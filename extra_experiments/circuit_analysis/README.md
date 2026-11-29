@@ -40,9 +40,9 @@ From the repo root:
 uv sync --group interp          # transformer-lens 4, transformers 5, torch, pandas
 
 # either open the notebook with the project's .venv as kernel, or:
-uv run python prototyping_scripts/circuit_analysis/circuit_analysis.py                  # instruct
-uv run python prototyping_scripts/circuit_analysis/circuit_analysis.py --stage sft
-uv run python prototyping_scripts/circuit_analysis/circuit_analysis.py --help
+uv run python extra_experiments/circuit_analysis/circuit_analysis.py                  # instruct
+uv run python extra_experiments/circuit_analysis/circuit_analysis.py --stage sft
+uv run python extra_experiments/circuit_analysis/circuit_analysis.py --help
 ```
 
 **Hardware.** A 7B model needs about 30 GB of memory in float32, or about 15 GB with

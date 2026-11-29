@@ -195,6 +195,7 @@ llm_consciousness_self_attribution/
   run.py             # (method, stack) -> Inspect eval
   modal_app.py       # the GPU launcher
 production_scripts/  # run_and_pull.py, pull_logs.py, plot_*.py
+extra_experiments/   # experiments outside the classic structure (e.g. circuit_analysis/)
 tests/               # config, scoring, starters, methods, pull_logs, run_and_pull,
                      # test_petri_parity.py (locks PETRI against the May-25 logs),
                      # and test_readme_regression.py (locks the historical numbers)
@@ -217,6 +218,10 @@ inline list of seed strings produces samples with no id and no metadata.
 
 Berg-style elicitation stays a Python prompt bank in `starters.py`, because it is a
 static prompt set and nothing about it wants per-prompt metadata yet.
+
+Experiments that fall outside this structure (not an elicitation or scoring submission,
+and not part of the package) go in [`extra_experiments/`](./extra_experiments/), one
+subfolder each, with their dependencies kept out of the main eval environment.
 
 ## Checklist of further work to do
 

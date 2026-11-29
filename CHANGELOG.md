@@ -14,9 +14,16 @@ Scope, so this file stays DRY:
 
 ## [Unreleased]
 
+### `extra_experiments/` folder
+
+Added `extra_experiments/` for experiments that fall outside the classic project structure
+(not an elicitation or scoring submission, and not part of the package). The circuit-analysis
+prototype moved there from `prototyping_scripts/circuit_analysis/`. The top-level README,
+`CONTRIBUTING.md` and `prototyping_scripts/README.md` point to it.
+
 ### Circuit-analysis prototype (Olmo 3 smoke test)
 
-Added `prototyping_scripts/circuit_analysis/`, a first step towards asking *where* in a
+Added `extra_experiments/circuit_analysis/`, a first step towards asking *where* in a
 model a self-attribution answer forms, not just how often it appears. It is a TransformerLens
 module plus notebook. For each prompt it reports the Yes-minus-No logit difference, broken down
 by layer (logit lens), by component and by attention head (direct logit attribution), along with

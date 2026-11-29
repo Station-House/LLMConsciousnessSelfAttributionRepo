@@ -66,7 +66,7 @@ checks that identity.
 Usage::
 
     uv sync --group interp
-    uv run python prototyping_scripts/circuit_analysis/circuit_analysis.py --stage instruct
+    uv run python extra_experiments/circuit_analysis/circuit_analysis.py --stage instruct
 
 or open ``olmo3_circuit_smoke_test.ipynb`` next to this file.
 """

@@ -41,7 +41,7 @@ generation:
 
 run:
   seed: 42
-  # Relative paths are resolved against prototyping_scripts/circuit_analysis/.
+  # Relative paths are resolved against extra_experiments/circuit_analysis/.
   output_dir: outputs
 
 analysis:

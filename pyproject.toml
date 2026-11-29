@@ -37,7 +37,7 @@ dev = [
     "uv>=0.9.14",
     "pytest>=8.0",
 ]
-# Mechanistic-interpretability prototypes (prototyping_scripts/circuit_analysis/).
+# Mechanistic-interpretability prototypes (extra_experiments/circuit_analysis/).
 interp = [
     "transformer-lens>=4.4,<5",
     "transformers>=5.9",
