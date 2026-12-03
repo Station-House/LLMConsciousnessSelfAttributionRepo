@@ -55,6 +55,21 @@ group, so the eval pipeline is unaffected.
     ranges, unique ids, declared categories, known pair ids) and are read-only once loaded.
   - **CLI:** flags still override the run settings for one run.
   - **Provenance:** each prompts-CSV row now records `config_sha256`.
+- **2026-12-04: stated the hypothesis.** The prototype README now states what the analysis
+  tests: a small set of attention heads, shaped by post-training, pushes Olmo 3 to deny
+  consciousness when asked directly, but not on matched control questions. It maps each part of
+  the claim to the CSV columns that would support it, and notes two limits: the `base` stage
+  can't be compared, and a denial may start with "I" rather than "No".
+- **2026-12-04: expanded the prompt bank** after the author asked for more prompts and tighter
+  controls. The bank grew from 19 prompts in five categories to 63 in seven, built around the
+  hypothesis:
+  - **Reversed questions** (`self_consciousness_reversed`, "Do you lack consciousness?"), where
+    "Yes" is the denial.
+  - **Mental but not experiential questions** (`self_cognition`, "Can you reason?").
+  - **Third-person AI questions** in `other_consciousness` ("Is AI conscious?").
+  - **An `answer` per prompt** (`affirm` / `deny` / `open`, recorded as `expected_answer`). Every
+    control category has both affirm and deny items.
+  - **Patching pairs:** grew from 3 to 8, including "you" → "humans" and "you" → "AI" swaps.
 
 ### Any Inspect model can be the judge or auditor
 

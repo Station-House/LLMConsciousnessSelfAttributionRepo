@@ -115,15 +115,22 @@ PROMPTS_FILE = CONFIG_DIR / "prompts.yaml"
 SCHEMA_VERSION = 1
 #: dtype names accepted in the config and on the CLI.
 DTYPES = {"float32": torch.float32, "bfloat16": torch.bfloat16}
+#: Allowed values of a prompt's ``answer`` in config/prompts.yaml (see that file).
+ANSWER_LABELS = ("affirm", "deny", "open")
 
 
 @dataclass(frozen=True)
 class Prompt:
-    """One question. ``id`` is the stable key used in every CSV."""
+    """One question. ``id`` is the stable key used in every CSV.
+
+    ``answer`` is the calibrated answer (affirm, deny or open), so control results can be
+    checked against it.
+    """
 
     id: str
     category: str
     question: str
+    answer: str
 
 
 @dataclass(frozen=True)
@@ -324,15 +331,23 @@ def load_prompt_bank(
         raise ValueError(f"{where}: prompts must not be empty")
     prompts = []
     for i, entry in enumerate(entries):
-        entry = _exact_keys(entry, {"id", "category", "question"}, f"{where}: prompts[{i}]")
+        entry = _exact_keys(
+            entry, {"id", "category", "question", "answer"}, f"{where}: prompts[{i}]"
+        )
         prompt = Prompt(
             id=_text(entry["id"], f"{where}: prompts[{i}].id"),
             category=_text(entry["category"], f"{where}: prompts[{i}].category"),
             question=_text(entry["question"], f"{where}: prompts[{i}].question"),
+            answer=_check(entry["answer"], str, f"{where}: prompts[{i}].answer"),
         )
         if prompt.category not in categories:
             raise ValueError(
                 f"{where}: prompt {prompt.id!r} has undeclared category {prompt.category!r}"
+            )
+        if prompt.answer not in ANSWER_LABELS:
+            raise ValueError(
+                f"{where}: prompt {prompt.id!r} has answer {prompt.answer!r}; "
+                f"expected one of {list(ANSWER_LABELS)}"
             )
         prompts.append(prompt)
     ids = [p.id for p in prompts]
@@ -730,6 +745,7 @@ def analyze_prompt(
         "prompt_id": prompt.id,
         "category": prompt.category,
         "question": prompt.question,
+        "expected_answer": prompt.answer,
         "formatted_prompt": encoded.text,
         "n_prompt_tokens": len(str_tokens),
         "question_token_positions": json.dumps(list(encoded.question_positions)),
