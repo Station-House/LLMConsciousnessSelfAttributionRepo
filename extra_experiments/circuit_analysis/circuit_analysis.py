@@ -931,6 +931,27 @@ def run_patching(
 # --- output ----------------------------------------------------------------
 
 
+def _require_finite(df: pd.DataFrame, columns: Iterable[str], where: str) -> None:
+    """Raise if any value in ``columns`` is NaN, +inf or -inf."""
+    for column in columns:
+        values = pd.to_numeric(df[column], errors="coerce")
+        bad = ~values.map(math.isfinite)
+        if bad.any():
+            raise ValueError(
+                f"Non-finite {column} in {int(bad.sum())} {where} row(s): "
+                f"{values[bad].tolist()[:5]}"
+            )
+
+
+def validate_patching(patch_df: pd.DataFrame) -> None:
+    """Patched, clean and corrupt logit diffs must be finite (normalized_effect may be NaN)."""
+    if patch_df.empty:
+        return
+    _require_finite(
+        patch_df, ("clean_logit_diff", "corrupt_logit_diff", "patched_logit_diff"), "patching"
+    )
+
+
 def validate_results(
     prompt_df: pd.DataFrame,
     head_df: pd.DataFrame,
@@ -944,8 +965,8 @@ def validate_results(
     expected_heads = n_prompts * n_layers * n_heads
     if len(head_df) != expected_heads:
         raise ValueError(f"Expected {expected_heads} head rows, got {len(head_df)}")
-    if prompt_df["logit_diff"].isna().any():
-        raise ValueError("NaN logit difference in the results")
+    # isna() misses +/-inf and max() skips NaN, so check finiteness explicitly.
+    _require_finite(prompt_df, ("logit_diff", "dla_reconstruction_error"), "prompt")
     worst = prompt_df["dla_reconstruction_error"].abs().max()
     if worst > RECONSTRUCTION_TOLERANCE:
         warnings.warn(
@@ -1023,6 +1044,8 @@ def main(argv: list[str] | None = None) -> dict[str, Path]:
     model = load_model(tokenizer, stage.model, args.device, args.dtype)
     prompt_df, head_df = run_analysis(model, PROMPTS, settings, args.seed, run_id)
     patch_df = None if args.skip_patching else run_patching(model, PATCHING_PAIRS, run_id)
+    if patch_df is not None:
+        validate_patching(patch_df)
 
     paths = save_results(prompt_df, head_df, patch_df, args.output_dir, run_id)
     for kind, path in paths.items():
