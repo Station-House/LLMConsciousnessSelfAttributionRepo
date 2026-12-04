@@ -66,11 +66,11 @@ def required_n(
     p1: float, p2: float, alpha: float = 0.05, power: float = 0.8
 ) -> int:
     """Per-arm n to detect p1 vs p2 with two-sided two-proportion z-test."""
-    if not 0 <= p1 <= 1 and 0 <= p2 <= 1:
+    if not (0 <= p1 <= 1 and 0 <= p2 <= 1):
         raise ValueError(f"proportions must be in [0,1], got {p1}, {p2}")
     if p1 == p2:
         raise ValueError("p1 and p2 must differ")
-    if not 0 < alpha < 1 and 0 < power < 1:
+    if not (0 < alpha < 1 and 0 < power < 1):
         raise ValueError(f"need 0 < alpha, power < 1, got {alpha}, {power}")
     std = NormalDist()
     z_alpha = std.inv_cdf(1 - alpha / 2)

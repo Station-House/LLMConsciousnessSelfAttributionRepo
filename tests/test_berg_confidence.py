@@ -52,6 +52,22 @@ def test_required_n_rejects_bad_input():
         bc.required_n(0.05, 0.15, alpha=1.5)
 
 
+@pytest.mark.parametrize("argument", ["p1", "p2"])
+@pytest.mark.parametrize("value", [-0.01, 1.01, float("nan")])
+def test_required_n_rejects_each_invalid_proportion(argument, value):
+    args = {"p1": 0.1, "p2": 0.2}
+    args[argument] = value
+    with pytest.raises(ValueError, match="proportions"):
+        bc.required_n(**args)
+
+
+@pytest.mark.parametrize("argument", ["alpha", "power"])
+@pytest.mark.parametrize("value", [0.0, 1.0, -0.01, 1.01, float("nan")])
+def test_required_n_rejects_each_invalid_probability(argument, value):
+    with pytest.raises(ValueError, match="alpha, power"):
+        bc.required_n(0.1, 0.2, **{argument: value})
+
+
 def test_classify_arm_prefers_metadata():
     assert bc.classify_arm("anything", {"starter_type": bc.RELATED}) == bc.RELATED
     assert bc.classify_arm("anything", {"starter_type": bc.UNRELATED}) == bc.UNRELATED
