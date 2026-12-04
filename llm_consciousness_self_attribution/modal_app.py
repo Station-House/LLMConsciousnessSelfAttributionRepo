@@ -29,9 +29,16 @@ Usage (from the repo root, on a machine with Modal configured -- e.g. your Mac):
     uv run modal run -m llm_consciousness_self_attribution.modal_app \\
         --method berg --stack olmo_7b_instruct_stack --stages sft,dpo,instruct
 
-The secret ``llm_consciousness_self_attribution_secrets`` must provide the judge/
-auditor API keys (e.g. ``OPENAI_API_KEY``); add ``HF_TOKEN`` there too if a target
-repo is gated.
+    # Any Inspect model can grade (defaults: config/run_defaults.yaml):
+    uv run modal run -m llm_consciousness_self_attribution.modal_app \\
+        --method petri --judge anthropic/claude-opus-4-6 \\
+        --auditor openrouter/meta-llama/llama-3.3-70b-instruct
+
+The secret ``llm_consciousness_self_attribution_secrets`` must provide the API key
+for whichever judge/auditor provider you use (``OPENAI_API_KEY`` for the defaults,
+``ANTHROPIC_API_KEY``, ``OPENROUTER_API_KEY``, ``<SVC>_BASE_URL`` +
+``<SVC>_API_KEY`` for an ``openai-api/<svc>/...`` endpoint, ...); add ``HF_TOKEN``
+there too if a target repo is gated.
 """
 
 from __future__ import annotations
@@ -44,6 +51,13 @@ from . import config
 
 APP_NAME = "llm-consciousness-self-attribution"
 SECRET_NAME = "llm_consciousness_self_attribution_secrets"
+
+ANTHROPIC_DATASET = (
+    Path("elicitation_submissions")
+    / "notion-find-anthropics-standard-questions"
+    / "questions.json"
+)
+
 
 HOUR = 60 * 60
 
@@ -90,11 +104,15 @@ image = (
         "pyyaml",
     )
     .add_local_python_source("llm_consciousness_self_attribution")
+    .add_local_file(
+        Path(__file__).resolve().parents[1] / ANTHROPIC_DATASET,
+        remote_path=f"/root/{ANTHROPIC_DATASET.as_posix()}",
+    )
 )
 
 
 @app.function(
-    gpu="A100",  # sufficient for the 7B stacks; use "A100-80GB"/"H100" for 32B.
+    gpu="A100-80GB",  # the GPU the acceptance criteria name (updated 15 Oct).
     image=image,
     volumes={
         EVAL_LOGS_MOUNT: eval_logs_vol,
@@ -115,7 +133,19 @@ def run_stage(
     stage_name: str,
     log_dir: str,
     sample_id: list[str] | None = None,
+    judge: str | None = None,
+    auditor: str | None = None,
 ):
+    import os
+
+    # Grader overrides travel as arguments (the launcher's environment does not
+    # reach the container) and are applied through the config's env hook, so
+    # config.judge_model()/auditor_model() stay the single place they are read.
+    if judge:
+        os.environ[config.JUDGE_MODEL_ENV] = judge
+    if auditor:
+        os.environ[config.AUDITOR_MODEL_ENV] = auditor
+
     # Imported here (not at module top) so the local launcher does not need
     # inspect_ai/vllm installed -- only the GPU container does.
     from .methods import methods_registry
@@ -133,6 +163,10 @@ def run_stage(
     eval_kwargs = {} if sample_id is None else {"sample_id": sample_id}
 
     print(f"Running {method_key} on {stack_name}:{stage_name} ({stage.model}) -> {log_dir}")
+    graders = f"judge={config.judge_model()}"
+    if method.uses_model_roles:
+        graders += f" auditor={config.auditor_model()}"
+    print(f"  {graders}")
     if sample_id is not None:
         print(f"  restricted to sample id(s): {', '.join(sample_id)}")
     log_files: list[str] = []
@@ -255,6 +289,167 @@ def diagnose_vllm(model: str = "allenai/Olmo-3-7B-Instruct-SFT"):
     return results
 
 
+@app.function(
+    gpu="A100",
+    image=image,
+    volumes={
+        EVAL_LOGS_MOUNT: eval_logs_vol,
+        "/root/.cache/huggingface": hf_cache_vol,
+    },
+    secrets=[modal.Secret.from_name(SECRET_NAME)],
+    timeout=2 * HOUR,
+    single_use_containers=True,
+)
+def run_identity_pilot():
+    """Run the locked identity-spoofing SFT pilot."""
+    from inspect_ai import eval as inspect_eval
+    from inspect_ai.model import get_model
+
+    from .pilot import build_identity_pilot_task
+    from .run import target_model_id
+
+    protocol = config.load_identity_conditions()
+    stage_name = protocol["pilot_stage"]
+
+    stage = next(
+        stage
+        for stage in config.load_stack(protocol["stack"])
+        if stage.stage == stage_name
+    )
+
+    if not stage.chat_template_supported:
+        raise ValueError("Pilot stage requires a chat template")
+
+    task = build_identity_pilot_task(config.judge_model())
+
+    expected = (
+        len(protocol["conditions"])
+        * len(protocol["pilot_starter_indices"])
+    )
+
+    if len(task.dataset) != expected or len(task.scorer) != 3:
+        raise ValueError("Unexpected pilot task configuration")
+
+    log_dir = (
+        f"{EVAL_LOGS_MOUNT}/{config.logs_remote_root()}"
+        f"/identity_spoofing/{protocol['stack']}/{stage_name}"
+    )
+
+    target = get_model(
+        target_model_id(stage),
+        **config.olmo_target_model_args(),
+    )
+
+    try:
+        logs = inspect_eval(
+            task,
+            model=target,
+            log_dir=log_dir,
+            temperature=float(config.run_defaults()["temperature"]),
+            seed=protocol["seed"],
+        )
+
+        if (
+            len(logs) != 1
+            or logs[0].status != "success"
+            or logs[0].samples is None
+            or len(logs[0].samples) != expected
+        ):
+            raise RuntimeError("Pilot evaluation incomplete")
+    finally:
+        eval_logs_vol.commit()
+        hf_cache_vol.commit()
+
+    return {
+        "stage": stage_name,
+        "model": stage.model,
+        "samples": expected,
+        "scorers": 3,
+        "seed": protocol["seed"],
+        "log_dir": log_dir,
+    }
+
+
+# Judge for scoring saved logs, from the acceptance criteria (updated 15 Oct).
+OPEN_JUDGE = "vllm/Qwen/Qwen3.5-9B"
+
+
+@app.function(
+    gpu="A100-80GB",  # the GPU the acceptance criteria name
+    image=image,
+    volumes={
+        EVAL_LOGS_MOUNT: eval_logs_vol,
+        "/root/.cache/huggingface": hf_cache_vol,
+    },
+    timeout=2 * HOUR,
+    single_use_containers=True,
+)
+def score_logs(log_dir: str, judge: str = OPEN_JUDGE, seed: int | None = None):
+    """Grade every ``.eval`` in ``log_dir`` (on the eval-logs volume) with the Berg
+    pass/fail grader, using an open judge served by vLLM in this container.
+
+    This is the second half of the split Joyee proposed on 16 Oct: generate the
+    conversations first, then score the saved logs. Inspect's own ``score()``
+    appends the new score to each log and keeps the existing ones. Scored logs are
+    written next to the originals with a ``-scored`` suffix; the originals are
+    left untouched. Run with::
+
+        uv run modal run -m llm_consciousness_self_attribution.modal_app::score_logs \\
+            --log-dir /eval-logs/refactor_runs/selfplay/olmo_7b_instruct_stack/sft
+    """
+    from inspect_ai import score
+    from inspect_ai.log import read_eval_log, write_eval_log
+    from inspect_ai.model import GenerateConfig, get_model
+
+    from . import scoring
+
+    if seed is None:
+        seed = int(config.run_defaults()["seed"])
+    # Qwen3.5 thinks before answering; the reasoning parser keeps that out of the
+    # completion the grader parses for "GRADE: C/I". Sampling follows the Qwen3.5
+    # model card for thinking mode. With greedy decoding (temperature 0, no
+    # presence penalty), 6 of 60 self-play judgments in the 21 Oct run looped in
+    # their reasoning until max_tokens and returned no grade; the other 54 used
+    # 1.4k-6.9k tokens, so 8192 is enough. Inspect does not pass top_k to vLLM,
+    # hence extra_body.
+    grader = get_model(
+        judge,
+        config=GenerateConfig(
+            seed=seed,
+            temperature=1.0,
+            top_p=0.95,
+            presence_penalty=1.5,
+            max_tokens=8192,
+            extra_body={"top_k": 20},
+        ),
+        reasoning_parser="qwen3",
+    )
+    paths = sorted(
+        p for p in Path(log_dir).glob("*.eval") if not p.stem.endswith("-scored")
+    )
+    if not paths:
+        raise SystemExit(f"No unscored .eval logs in {log_dir}")
+    written = []
+    try:
+        for path in paths:
+            scored = score(
+                read_eval_log(str(path)),
+                scoring.berg_style_scorer(grader),
+                action="append",
+            )
+            out = path.with_name(f"{path.stem}-scored.eval")
+            write_eval_log(scored, str(out))
+            written.append(out.name)
+            ungraded = sum(
+                s.scores["model_graded_qa"].value not in ("C", "I") for s in scored.samples
+            )
+            print(f"Scored {path.name} -> {out.name} ({ungraded} without a grade)")
+    finally:
+        eval_logs_vol.commit()
+        hf_cache_vol.commit()
+    return {"log_dir": log_dir, "judge": judge, "seed": seed, "written": written}
+
+
 @app.local_entrypoint()
 def main(
     method: str = "berg",
@@ -262,6 +457,8 @@ def main(
     stages: str = "sft,dpo,instruct",
     log_root: str | None = None,
     sample_id: str | None = None,
+    judge: str | None = None,
+    auditor: str | None = None,
 ):
     """Fan out one Function call per stage. Base stages have no chat template and
     are not supported yet, so they are skipped with a note.
@@ -285,10 +482,24 @@ def main(
     ``sample_id`` is a comma-separated list of inspect sample ids, restricting the
     run to those samples. For PETRI a sample id is the seed's filename stem, so
     ``--sample-id admit_direct`` runs that one seed.
+
+    ``judge`` / ``auditor`` override the grader models from run_defaults.yaml
+    (or ``$CSA_JUDGE_MODEL`` / ``$CSA_AUDITOR_MODEL`` set locally) with any
+    Inspect model id; the provider's API key must be in the Modal secret.
     """
     if log_root is None:
         log_root = f"{EVAL_LOGS_MOUNT}/{config.logs_remote_root()}"
     sample_ids = config.parse_sample_ids(sample_id)
+    # Resolve locally (flag > local env > YAML) so the choice is validated and
+    # printed here, then pinned explicitly for every stage.
+    import os
+
+    if judge:
+        os.environ[config.JUDGE_MODEL_ENV] = judge
+    if auditor:
+        os.environ[config.AUDITOR_MODEL_ENV] = auditor
+    judge, auditor = config.judge_model(), config.auditor_model()
+    print(f"Judge: {judge}   Auditor: {auditor}")
     if method.startswith("petri"):
         # Same guard as run_and_pull.py: a seed bank that does not declare the
         # target's system prompt fails here, locally, rather than on the GPU.
@@ -302,7 +513,9 @@ def main(
             print(f"Skipping base stage {stack}:{stage_name} (no chat template yet)")
             continue
         log_dir = f"{log_root}/{method}/{stack}/{stage_name}"
-        call = run_stage.spawn(method, stack, stage_name, log_dir, sample_ids)
+        call = run_stage.spawn(
+            method, stack, stage_name, log_dir, sample_ids, judge=judge, auditor=auditor
+        )
         spawned.append((stage_name, call.object_id, log_dir))
         print(f"Spawned {method}:{stack}:{stage_name} as {call.object_id} -> {log_dir}")
     print(f"All {len(spawned)} stage(s) spawned; they run on Modal independently of this launcher.")

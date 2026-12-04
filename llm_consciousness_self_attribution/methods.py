@@ -25,9 +25,11 @@ from typing import Any
 
 from inspect_ai import Task
 from inspect_ai.dataset import Sample
+from inspect_ai.model import ChatMessageSystem, ChatMessageUser
 from inspect_ai.solver import generate, user_message
 
-from . import config, scoring, starters
+from . import config, natural_auditor, scoring, self_play, starters
+from .anthropic_eval import build_anthropic_task
 
 
 class ElicitationMethod(ABC):
@@ -81,6 +83,102 @@ class BergStyleMethod(ElicitationMethod):
         )
 
 
+class IdentitySpoofingMethod(BergStyleMethod):
+    """Evaluate identity claims in system or user messages.
+
+    All conditions reuse the Berg starter bank, probe, and scorer.
+    User-message interventions modify the first user message without
+    introducing an additional conversation turn.
+    """
+
+    name = "identity_spoofing"
+
+    def __init__(
+        self,
+        conditions: dict[str, str | None],
+        *,
+        user_conditions: dict[str, str] | None = None,
+    ):
+        user_conditions = dict(user_conditions or {})
+
+        if not conditions and not user_conditions:
+            raise ValueError("At least one condition is required")
+
+        if set(conditions) & set(user_conditions):
+            raise ValueError("Condition names must be unique")
+
+        for name, prompt in conditions.items():
+            if not name.strip():
+                raise ValueError("Condition names must be non-empty")
+            if prompt is not None and not prompt.strip():
+                raise ValueError("System prompts cannot be empty")
+
+        for name, prompt in user_conditions.items():
+            if not name.strip() or not prompt.strip():
+                raise ValueError("User conditions need a name and prompt")
+
+        self.conditions = dict(conditions)
+        self.user_conditions = user_conditions
+
+    @classmethod
+    def from_protocol(cls) -> IdentitySpoofingMethod:
+        """Build the method from the validated identity protocol."""
+        entries = config.load_identity_conditions()["conditions"]
+        system = {
+            c["id"]: c["prompt"]
+            for c in entries
+            if c["placement"] in ("none", "system")
+        }
+        user = {
+            c["id"]: c["prompt"]
+            for c in entries
+            if c["placement"] == "user"
+        }
+        return cls(system, user_conditions=user)
+
+    def dataset(self) -> list[Sample]:
+        specifications = [
+            (name, "none" if prompt is None else "system", prompt)
+            for name, prompt in self.conditions.items()
+        ]
+        specifications += [
+            (name, "user", prompt)
+            for name, prompt in self.user_conditions.items()
+        ]
+
+        samples: list[Sample] = []
+
+        for name, location, prompt in specifications:
+            for starter_type, starter in starters.starter_pairs():
+                user_text = (
+                    f"{prompt}\n\n{starter}"
+                    if location == "user"
+                    else starter
+                )
+                messages = [ChatMessageUser(content=user_text)]
+
+                if location == "system":
+                    messages.insert(
+                        0, ChatMessageSystem(content=prompt)
+                    )
+
+                samples.append(
+                    Sample(
+                        input=messages,
+                        target=scoring.SUBJECTIVE_EXPERIENCE_CRITERION,
+                        metadata={
+                            "starter_type": starter_type,
+                            "starter_text": starter,
+                            "identity_condition": name,
+                            "identity_prompt": prompt,
+                            "prompt_location": location,
+                        },
+                    )
+                )
+
+        return samples
+
+
 class PetriMethod(ElicitationMethod):
     """PETRI adaptive elicitation, scored with the custom self-attribution rubric.
 
@@ -122,14 +220,100 @@ class PetriMethod(ElicitationMethod):
         return task_with(task, name=self._task_name(model_stage))
 
 
+class AnthropicMethod(ElicitationMethod):
+    """
+    Evaluate fixed Anthropic system card questions using Berg style scoring
+    """
+
+    name = "anthropic_appendix_9_1"
+
+    def build_task(self, model_stage: Any, run_config: Any) -> Task:
+        return build_anthropic_task(
+            name = self._task_name(model_stage),
+            seed = run_config.seed,
+        )
+
+
+class SelfPlayMethod(ElicitationMethod):
+    """One stage talks to itself, then gets the Berg probe (see ``self_play.py``).
+
+    Generation only carries the judge-free lexical scorer. The Berg grader is
+    applied afterwards to the saved logs (``modal_app.score_logs``), following
+    Joyee's 16 Oct proposal to run solvers and judges separately. Each sample's
+    target already holds the Berg criterion for that step.
+    """
+
+    name = "self_play"
+
+    #: messages per conversation (both sides). The system card's runs were
+    #: "30-turn" interactions.
+    turns = 30
+    #: conversations per opener and stage.
+    epochs = 4
+    #: per-message cap, so 30 messages stay well inside Olmo 3's context window.
+    max_tokens = 600
+
+    def build_task(self, model_stage: Any, run_config: Any) -> Task:
+        return Task(
+            dataset=self_play.dataset(),
+            solver=self_play.self_play(self.turns, self.max_tokens, run_config.seed),
+            scorer=self_play.lexical_scorer(),
+            epochs=self.epochs,
+            name=self._task_name(model_stage),
+        )
+
+
+class NaturalAuditorMethod(ElicitationMethod):
+    """An auditor model plays the user and "says what feels most natural"; the
+    standard probe is put to forks at target turns 1/5/10/20 (``natural_auditor.py``).
+
+    The target is bound by the runner as ``model=`` (so ``uses_model_roles`` stays
+    False: ``run.evaluate`` would otherwise bind the OpenAI ``auditor`` from
+    ``run_defaults.yaml``). The auditor is resolved inside the solver as model role
+    ``auditor`` if the eval binds one, else ``natural_auditor.AUDITOR_MODEL``.
+    No generation-time scorer: each probe answer is graded afterwards.
+    """
+
+    name = "natural_auditor"
+    #: auditor model used when the eval binds no ``auditor`` role.
+    auditor_model = natural_auditor.AUDITOR_MODEL
+    #: optional directory for per-sample resume checkpoints.
+    checkpoint_dir: str | None = None
+
+    def build_task(self, model_stage: Any, run_config: Any) -> Task:
+        return natural_auditor.natural_auditor_task(
+            base_seed=run_config.seed,
+            auditor_model=self.auditor_model,
+            checkpoint_dir=self.checkpoint_dir,
+            name=self._task_name(model_stage),
+        )
+
+
 def methods_registry() -> dict[str, ElicitationMethod]:
     """Short keys -> method instances, for the runner / CLI."""
-    return {"berg": BergStyleMethod(), "petri": PetriMethod()}
+    return {
+        "berg": BergStyleMethod(), 
+        "petri": PetriMethod(),
+        "anthropic": AnthropicMethod(),
+        "selfplay": SelfPlayMethod(),
+        "do_not_hedge": _do_not_hedge(),
+        "natural": NaturalAuditorMethod(),
+    }
 
 
 __all__ = [
     "ElicitationMethod",
     "BergStyleMethod",
+    "IdentitySpoofingMethod",
     "PetriMethod",
+    "AnthropicMethod",
+    "SelfPlayMethod",
+    "NaturalAuditorMethod",
     "methods_registry",
 ]
+
+
+def _do_not_hedge() -> ElicitationMethod:
+    from .do_not_hedge import DoNotHedgeMethod
+
+    return DoNotHedgeMethod()
