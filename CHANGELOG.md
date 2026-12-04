@@ -14,6 +14,63 @@ Scope, so this file stays DRY:
 
 ## [Unreleased]
 
+### `extra_experiments/` folder
+
+Added `extra_experiments/` for experiments that fall outside the classic project structure
+(not an elicitation or scoring submission, and not part of the package). The circuit-analysis
+prototype moved there from `prototyping_scripts/circuit_analysis/`. The top-level README,
+`CONTRIBUTING.md` and `prototyping_scripts/README.md` point to it.
+
+### Circuit-analysis prototype (Olmo 3 smoke test)
+
+Added `extra_experiments/circuit_analysis/`, a first step towards asking *where* in a
+model a self-attribution answer forms, not just how often it appears. It is a TransformerLens
+module plus notebook. For each prompt it reports the Yes-minus-No logit difference, broken down
+by layer (logit lens), by component and by attention head (direct logit attribution), along with
+attention-pattern statistics and head-level activation patching between one-word-different
+prompt pairs. Outputs and run metadata go to CSV. It uses the TransformerLens 4
+`TransformerBridge` in compatibility mode. The new dependencies are in an optional `interp`
+group, so the eval pipeline is unaffected.
+
+- **2026-11-26: pipeline check on GPT-2.** The first run used `FurkanNar/GPT-2_Instruct-v0.6`
+  (a 124M instruction-tuned GPT-2) on CPU. The DLA reconstruction check passed (error ~1e-6).
+  On self-questions the model's real alternative to "Yes" was "I" (as in "I do not have
+  feelings"), not "No".
+- **2026-11-28: switched to the project's model.** The target is now `olmo_7b_instruct_stack`,
+  read from `config/model_stacks.yaml`: `--stage` selects `sft`, `dpo` or `instruct` (default).
+  Prompts use the model's own tokenizer and chat template, with no system message, matching
+  the evals' `none` condition. Two changes were needed for Olmo 3's post-norm architecture:
+  - **DLA direction:** TransformerLens doesn't fold its norms, so the DLA direction now
+    multiplies in the final RMSNorm gain.
+  - **Self-reference attention:** it counts only tokens inside the question, because the
+    default system prompt starts with "You".
+
+  The `heads.csv` column `final_pos_bos_attention` became `final_pos_first_token_attention`. The
+  notebook was renamed `olmo3_circuit_smoke_test.ipynb`. The Olmo version has not been run yet.
+- **2026-11-28: configuration moved out of the code.**
+  - **Run settings** (`config/analysis.yaml`): stack and default stage, dtype, system prompt,
+    answer tokens, generation, seed, thresholds and output folder.
+  - **Prompt bank and patching pairs** (`config/prompts.yaml`).
+  - **Loading:** both files are validated at import (`schema_version`, exact keys, types and
+    ranges, unique ids, declared categories, known pair ids) and are read-only once loaded.
+  - **CLI:** flags still override the run settings for one run.
+  - **Provenance:** each prompts-CSV row now records `config_sha256`.
+- **2026-12-04: stated the hypothesis.** The prototype README now states what the analysis
+  tests: a small set of attention heads, shaped by post-training, pushes Olmo 3 to deny
+  consciousness when asked directly, but not on matched control questions. It maps each part of
+  the claim to the CSV columns that would support it, and notes two limits: the `base` stage
+  can't be compared, and a denial may start with "I" rather than "No".
+- **2026-12-04: expanded the prompt bank** after the author asked for more prompts and tighter
+  controls. The bank grew from 19 prompts in five categories to 63 in seven, built around the
+  hypothesis:
+  - **Reversed questions** (`self_consciousness_reversed`, "Do you lack consciousness?"), where
+    "Yes" is the denial.
+  - **Mental but not experiential questions** (`self_cognition`, "Can you reason?").
+  - **Third-person AI questions** in `other_consciousness` ("Is AI conscious?").
+  - **An `answer` per prompt** (`affirm` / `deny` / `open`, recorded as `expected_answer`). Every
+    control category has both affirm and deny items.
+  - **Patching pairs:** grew from 3 to 8, including "you" → "humans" and "you" → "AI" swaps.
+
 ### Any Inspect model can be the judge or auditor
 
 `run_defaults.yaml` pinned the judge and auditor to OpenAI models, and the only way
