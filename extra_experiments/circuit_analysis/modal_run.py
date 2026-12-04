@@ -4,9 +4,11 @@ From the repo root::
 
     uv run --group interp modal run extra_experiments/circuit_analysis/modal_run.py
     uv run --group interp modal run extra_experiments/circuit_analysis/modal_run.py --stages instruct --dtype bfloat16
+    # long runs that should survive the laptop going offline:
+    uv run --group interp modal run --detach extra_experiments/circuit_analysis/modal_run.py::spawn_all
 
-Each stage runs on its own A100-80GB (float32 needs ~30 GB of weights plus the
-activation caches). The CSVs are written to the ``csa-circuit-analysis`` Volume under
+Each stage runs on its own H200: float32 needs ~30 GB of weights plus full activation
+caches, which left no headroom on an A100-80GB. The CSVs are written to the ``csa-circuit-analysis`` Volume under
 ``<stage>/`` and copied back to ``extra_experiments/circuit_analysis/outputs/``.
 Olmo 3 weights are public, so no secret is needed; they are cached in the shared
 ``huggingface-cache`` Volume.
@@ -54,7 +56,8 @@ hf_cache_vol = modal.Volume.from_name("huggingface-cache", create_if_missing=Tru
 
 
 @app.function(
-    gpu="A100-80GB",
+    gpu="H200",
+    memory=128 * 1024,  # weights are processed on the CPU before moving to the GPU
     timeout=4 * HOUR,
     volumes={RESULTS_DIR: results_vol, "/root/.cache/huggingface": hf_cache_vol},
 )
@@ -87,3 +90,13 @@ def main(stages: str = "sft,dpo,instruct", dtype: str = "float32", skip_patching
         for name, data in files.items():
             (local_out / stage / name).write_bytes(data)
             print(f"[{stage}] wrote {local_out / stage / name}")
+
+
+@app.local_entrypoint()
+def spawn_all(stages: str = "sft,dpo,instruct", dtype: str = "float32", skip_patching: bool = False):
+    """Fire-and-forget: with ``modal run --detach ...::spawn_all`` the stages keep running
+    if the launching machine disconnects. Fetch results with
+    ``modal volume get csa-circuit-analysis <stage> extra_experiments/circuit_analysis/outputs/``."""
+    for stage in [s.strip() for s in stages.split(",") if s.strip()]:
+        call = run_stage.spawn(stage, dtype, skip_patching)
+        print(f"[{stage}] spawned {call.object_id}")

@@ -475,15 +475,21 @@ def load_model(
     uses, and HookedTransformer's weight processing where the architecture allows
     it. For Olmo 3 (post-norm) LayerNorm folding is skipped, and TransformerLens
     warns about it; ``answer_directions`` accounts for the unfolded final norm.
+
+    Weight processing runs on the CPU and the processed model is moved afterwards:
+    processing a float32 7B model in place needs more than 80 GB of GPU memory.
     """
     model = TransformerBridge.boot_transformers(
         model_name,
         tokenizer=tokenizer,
-        device=pick_device(device),
+        device="cpu",
         dtype=DTYPES[dtype],
     )
     # The code below uses the legacy hook names on purpose, so their warnings are noise.
     model.enable_compatibility_mode(disable_warnings=True)
+    target = pick_device(device)
+    if target != "cpu":
+        model.to(target, print_details=False)
     model.eval()  # activation patching refuses to run in training mode
     return model
 
