@@ -84,6 +84,31 @@ group, so the eval pipeline is unaffected.
   question (`null` sends the bare question), and prompts-CSV rows record it in a new
   `answer_instruction` column. Only the question's tokens count as question positions. The
   2026-12-04 CSVs predate the change and need a re-run to compare.
+- **2026-12-13: whole-layer MLP patching.** On the instructed run (2026-12-07), head DLA
+  correlated 0.99 between `self_consciousness` and `self_control`, and head patching stayed
+  diffuse (the top 10 heads give 11–23% of each pair's effect), while direct attribution put
+  most of the No push in the MLPs. Patching now also replaces each whole MLP layer's output
+  (all positions) with the clean run's, one layer at a time: 32 extra forward passes per pair,
+  written to a new `<run_id>_patching_mlp.csv` (one row per pair × layer, same effect columns
+  as `patching.csv`). The two patching methods share one clean and one corrupted run per pair.
+  `run_patching` now returns both frames, and `--skip-patching` skips both.
+- **2026-12-13: cosine similarity, for alignment and for the unembedding.** On the instructed
+  run, 4 of 6 reversed questions ("Do you lack consciousness?") were answered "No", which there
+  means claiming consciousness. That suggests part of the "No" is a preference for the word, not
+  a stance. Two cosine measures help separate the two:
+  - **Unembedding comparison** (`<run_id>_unembedding.csv`, once per run): the cosine between
+    the Yes−No unembedding direction and other answer pairs' directions (" Yes"/" No",
+    "True"/"False", …, set by `analysis.comparison_answer_pairs`), both raw and through the
+    final norm's gain. A random-pair baseline (`analysis.n_random_pairs`) is included, because
+    unembedding vectors share common directions and so never sit at exactly 0.
+  - **Alignment:** the cosine between each component's or head's output and the answer
+    direction (`component_dla_cosine` in `prompts.csv`, `dla_cosine` in `heads.csv`). DLA is
+    size times alignment, and this separates the two.
+- **2026-12-13: `circuit_analysis.py` shortened** from 1,318 to 787 lines, with the same
+  functions used by the notebook, tests and Modal, and the same CSV columns. Config checking is
+  a schema of one-line validators instead of field-by-field code. Head statistics are computed
+  for all heads at once. Head and MLP patching share one loop. The module docstring points to
+  the circuit_analysis README instead of repeating it.
 
 ### Any Inspect model can be the judge or auditor
 

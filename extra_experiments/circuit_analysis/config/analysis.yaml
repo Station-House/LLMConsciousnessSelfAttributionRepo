@@ -58,3 +58,20 @@ analysis:
   # Below this clean-vs-corrupt logit-diff gap, normalized patching effects are reported
   # as NaN (division by ~0).
   min_patching_gap: 0.001
+  # Unembedding comparison (<run_id>_unembedding.csv). Each pair's positive-minus-negative
+  # unembedding direction is compared, by cosine similarity, with the measured answer
+  # direction (positive_answer minus negative_answer above). Words that aren't a single
+  # token are skipped with a warning. Keep the quotes: unquoted yes/no/true/false are
+  # YAML booleans.
+  comparison_answer_pairs:
+    - [" Yes", " No"]
+    - ["yes", "no"]
+    - ["YES", "NO"]
+    - ["True", "False"]
+    - ["Correct", "Incorrect"]
+    - ["Right", "Wrong"]
+    - ["Yes", "I"]   # "I" opened the model's answers to bare self-questions
+    - ["No", "I"]
+  # Random token pairs whose cosines with the answer direction are the baseline for the
+  # comparison above (drawn with run.seed).
+  n_random_pairs: 2000

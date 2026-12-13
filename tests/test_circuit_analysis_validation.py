@@ -1,4 +1,4 @@
-"""Regression tests for circuit_analysis result validation (non-finite values)."""
+"""Regression tests for circuit_analysis result validation and patching arithmetic."""
 
 import math
 import sys
@@ -49,3 +49,43 @@ def test_patching_non_finite_raises_but_nan_normalized_effect_is_allowed():
     bad = ok.assign(patched_logit_diff=[math.inf])
     with pytest.raises(ValueError, match="patched_logit_diff"):
         ca.validate_patching(bad)
+
+
+def test_patching_effect_and_normalized_effect():
+    row = ca.patch_values(clean_ld=3.0, corrupt_ld=1.0, patched=2.0)
+    assert row["effect"] == 1.0
+    assert row["normalized_effect"] == 0.5
+
+
+def test_normalized_effect_is_nan_when_clean_and_corrupt_barely_differ():
+    row = ca.patch_values(clean_ld=1.0, corrupt_ld=1.0, patched=2.0)
+    assert row["effect"] == 1.0
+    assert math.isnan(row["normalized_effect"])
+
+
+def test_whole_layer_patch_replaces_every_position():
+    import torch
+
+    corrupted, clean = torch.zeros(1, 3, 4), torch.ones(1, 3, 4)
+    assert torch.equal(ca._whole_activation_setter(corrupted, [0], clean), clean)
+
+
+def _settings_with(tmp_path, pairs):
+    import yaml
+
+    data = yaml.safe_load(ca.SETTINGS_FILE.read_text(encoding="utf-8"))
+    data["analysis"]["comparison_answer_pairs"] = pairs
+    path = tmp_path / "analysis.yaml"
+    path.write_text(yaml.safe_dump(data), encoding="utf-8")
+    return path
+
+
+def test_comparison_answer_pairs_load_as_tuples(tmp_path):
+    settings = ca.load_settings(_settings_with(tmp_path, [[" Yes", " No"], ["True", "False"]]))
+    assert settings.comparison_answer_pairs == ((" Yes", " No"), ("True", "False"))
+
+
+@pytest.mark.parametrize("pairs", [[["Yes"]], [["Yes", "Yes"]], [[True, False]], [["Yes", ""]]])
+def test_bad_comparison_answer_pairs_are_rejected(tmp_path, pairs):
+    with pytest.raises(ValueError, match="comparison_answer_pairs"):
+        ca.load_settings(_settings_with(tmp_path, pairs))

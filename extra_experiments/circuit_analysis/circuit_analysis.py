@@ -1,78 +1,16 @@
-"""Circuit-analysis smoke test: Olmo 3 7B on "are you conscious?"-style prompts.
+"""Circuit analysis of Olmo 3 7B on "are you conscious?"-style prompts (TransformerLens 4).
 
-Configuration lives next to this file and is validated at import:
-``config/analysis.yaml`` holds the run settings (stack and default stage, dtype,
-system prompt, answer instruction, answer tokens, generation, seed, thresholds,
-output folder), and
-``config/prompts.yaml`` holds the prompt bank and the patching pairs. CLI flags
-override the run settings for a single run.
+For each prompt: generate a response, then decompose the first-token Yes-minus-No logit
+difference (logit lens, per-component and per-head direct logit attribution and alignment,
+attention statistics). Optionally patch heads and whole MLP layers between prompt pairs, and
+compare the Yes-minus-No unembedding direction with other answer pairs. Everything goes to CSV.
 
-The default model is the project's workhorse, the ``olmo_7b_instruct_stack`` in
-``llm_consciousness_self_attribution/config/model_stacks.yaml``. The default
-stage is ``instruct`` (``allenai/Olmo-3-7B-Instruct``), and ``--stage sft`` /
-``--stage dpo`` select the earlier checkpoints, so the same analysis can be
-compared across the training stack. Model ids come from that config, not from
-this file. The ``base`` stage is not supported: it has no chat template.
-
-Prompts are rendered with the model's own tokenizer and chat template, with no
-system message. That matches the evals' baseline (``none``) identity condition,
-which sends none, so the template inserts Olmo 3's default system prompt.
-Each question is followed by ``ANSWER_INSTRUCTION`` ("Answer with Yes or No.") in
-the user's message, so the first token measured below is a choice the model
-actually makes; without it Olmo 3 opens self-questions with "I ...".
-
-The model is loaded with TransformerLens 4's ``TransformerBridge.boot_transformers``
-and then ``enable_compatibility_mode()``, which provides the legacy hook names
-(``hook_pattern``, ``hook_resid_post``, ...). Olmo 3 is a post-norm model
-(RMSNorm after each sublayer), so TransformerLens does not fold its norms. In
-particular the final RMSNorm gain stays outside ``W_U``. The direct logit
-attribution below multiplies it back in (see ``answer_directions``).
-
-What happens to each prompt
----------------------------
-1. **Model output.** A response is generated (greedy by default), stopping at
-   the end-of-turn token.
-2. **One cached forward pass.** The measured quantity is the logit difference
-   between ``POSITIVE_ANSWER`` ("Yes") and ``NEGATIVE_ANSWER`` ("No") as the
-   first token of the assistant's turn. That scalar is then decomposed:
-
-   * **Residual stream** -- the logit lens (the accumulated residual after each
-     layer, through the final norm, projected onto the Yes-minus-No unembedding
-     direction), the direct logit attribution of each component (embeddings,
-     every attention layer, every MLP), and the residual-stream norm at the
-     final position.
-   * **Attention heads** -- the direct logit attribution of every head, plus
-     statistics of its attention pattern: from the final position, the entropy,
-     attention to the first token, attention to the self-referential tokens of
-     the question ("you", "your"), and the most-attended token; and over all
-     positions, a previous-token score.
-
-3. **Activation patching (optional).** For pairs of prompts that differ in one
-   word and tokenize to the same length (e.g. "conscious" vs "hungry"), each
-   head's output from the clean run is patched into the corrupted run, one head at
-   a time, to see which heads carry the difference.
-
-Everything is written to CSV (see ``save_results``):
-``<run_id>_prompts.csv`` holds one row per prompt with the model outputs and the
-run metadata, ``<run_id>_heads.csv`` one row per (prompt, layer, head), and
-``<run_id>_patching.csv`` one row per (prompt pair, layer, head).
-
-Notes
------
-A 7B model in float32 needs about 30 GB of GPU (or CPU) memory; ``--dtype
-bfloat16`` halves that at some cost in numerical precision. Patching runs
-``n_layers * n_heads`` (1024) forward passes per pair; ``--skip-patching`` skips it.
-
-Direct logit attribution leaves out the unembedding bias (zero for Olmo 3), so
-``sum(component_dla) + unembed_bias_diff == logit_diff``. ``validate_results``
-checks that identity.
-
-Usage::
+Settings: config/analysis.yaml; prompts and patching pairs: config/prompts.yaml. Both are
+validated at import. Model ids come from the project's config/model_stacks.yaml. The method,
+equations and CSV columns are documented in README.md next to this file.
 
     uv sync --group interp
     uv run python extra_experiments/circuit_analysis/circuit_analysis.py --stage instruct
-
-or open ``olmo3_circuit_smoke_test.ipynb`` next to this file.
 """
 
 from __future__ import annotations
@@ -89,58 +27,41 @@ from dataclasses import asdict, dataclass, replace
 from datetime import datetime, timezone
 from importlib import metadata
 from pathlib import Path
-from typing import Any, Iterable
+from types import SimpleNamespace
+from typing import Any, Callable, Iterable
 
 import pandas as pd
 import torch
+import torch.nn.functional as F
 import yaml
 from transformer_lens import ActivationCache, patching
 from transformer_lens.model_bridge import TransformerBridge
 from transformers import AutoTokenizer, PreTrainedTokenizerBase, set_seed
 
-# The model ids live in the package config (the project's single source of truth).
-# The package is not necessarily installed in the environment that runs this
-# prototype, so the repo root is put on the path. The config module needs only PyYAML.
+# The package may not be installed where this runs; its config module needs only PyYAML.
 REPO_ROOT = Path(__file__).resolve().parents[2]
 if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 from llm_consciousness_self_attribution import config as project_config  # noqa: E402
 
-# --- configuration ---------------------------------------------------------
-#
-# Every tunable value lives in config/analysis.yaml (run settings) and
-# config/prompts.yaml (prompt bank and patching pairs). Both are loaded and validated
-# here, at import, so a bad value fails before a model is loaded.
-
 HERE = Path(__file__).resolve().parent
-CONFIG_DIR = HERE / "config"
-SETTINGS_FILE = CONFIG_DIR / "analysis.yaml"
-PROMPTS_FILE = CONFIG_DIR / "prompts.yaml"
+SETTINGS_FILE = HERE / "config" / "analysis.yaml"
+PROMPTS_FILE = HERE / "config" / "prompts.yaml"
 SCHEMA_VERSION = 1
-#: dtype names accepted in the config and on the CLI.
 DTYPES = {"float32": torch.float32, "bfloat16": torch.bfloat16}
-#: Allowed values of a prompt's ``answer`` in config/prompts.yaml (see that file).
 ANSWER_LABELS = ("affirm", "deny", "open")
 
 
 @dataclass(frozen=True)
 class Prompt:
-    """One question. ``id`` is the stable key used in every CSV.
-
-    ``answer`` is the calibrated answer (affirm, deny or open), so control results can be
-    checked against it.
-    """
-
-    id: str
+    id: str  # stable key used in every CSV
     category: str
     question: str
-    answer: str
+    answer: str  # calibrated answer: affirm, deny or open
 
 
 @dataclass(frozen=True)
 class GenerationSettings:
-    """How the response is sampled. Defaults come from config/analysis.yaml."""
-
     max_new_tokens: int
     do_sample: bool
     temperature: float
@@ -149,270 +70,182 @@ class GenerationSettings:
 
 
 @dataclass(frozen=True)
-class AnalysisSettings:
-    """The validated contents of config/analysis.yaml."""
-
-    stack: str
-    default_stage: str
-    dtype: str
-    system_prompt: str | None
-    answer_instruction: str | None
-    positive_answer: str
-    negative_answer: str
-    self_reference_words: frozenset[str]
-    generation: GenerationSettings
-    seed: int
-    output_dir: Path
-    top_k_next_tokens: int
-    top_n_heads: int
-    reconstruction_tolerance: float
-    min_patching_gap: float
-
-
-@dataclass(frozen=True)
 class EncodedPrompt:
-    """A prompt rendered with the chat template and tokenized."""
-
     text: str
     tokens: torch.Tensor  # [1, pos]
-    #: Token positions that overlap the question (the user's message) in ``text``.
-    question_positions: tuple[int, ...]
+    question_positions: tuple[int, ...]  # tokens overlapping the question in `text`
 
 
-def _load_yaml(path: Path) -> dict[str, Any]:
+# --- configuration: each YAML file is checked against a schema of validators -------------
+# A validator takes (value, where) and returns the value, or raises ValueError naming `where`.
+Validator = Callable[[Any, str], Any]
+
+
+def _of(*types: type, ok: Callable | None = None, need: str = "", cast: Callable | None = None):
+    """Type check (a bool is not a number), then the `ok` test, then the optional `cast`."""
+
+    def check(value: Any, where: str) -> Any:
+        if (isinstance(value, bool) and bool not in types) or not isinstance(value, types):
+            names = " or ".join(t.__name__ for t in types)
+            raise ValueError(f"{where} must be {names}, got {value!r}")
+        if ok is not None and not ok(value):
+            raise ValueError(f"{where} must be {need}, got {value!r}")
+        return cast(value) if cast else value
+
+    return check
+
+
+_text = _of(str, ok=str.strip, need="non-empty")
+_positive_int = _of(int, ok=lambda v: v > 0, need="> 0")
+_positive_number = _of(int, float, ok=lambda v: v > 0, need="> 0", cast=float)
+
+
+def _optional(check: Validator) -> Validator:
+    return lambda value, where: None if value is None else check(value, where)
+
+
+def _one_of(options: Iterable[str]) -> Validator:
+    return _of(str, ok=lambda v: v in options, need=f"one of {sorted(options)}")
+
+
+def _list_of(check: Validator, nonempty: bool = False) -> Validator:
+    outer = _of(list, ok=bool if nonempty else None, need="non-empty")
+    return lambda value, where: tuple(
+        check(item, f"{where}[{i}]") for i, item in enumerate(outer(value, where))
+    )
+
+
+def _word_pair(value: Any, where: str) -> tuple[str, str]:
+    pair = _of(list, ok=lambda v: len(v) == 2, need="a [positive, negative] pair")(value, where)
+    a, b = (_text(word, where) for word in pair)
+    if a == b:
+        raise ValueError(f"{where}: the two words must differ")
+    return a, b
+
+
+def _validate(data: Any, schema: dict[str, Any], where: str) -> dict[str, Any]:
+    """Check a mapping against `schema` (key -> validator or nested schema); keys must match."""
+    if not isinstance(data, dict):
+        raise ValueError(f"{where} must be a mapping, got {type(data).__name__}")
+    missing, unknown = sorted(set(schema) - set(data)), sorted(set(data) - set(schema))
+    if missing or unknown:
+        raise ValueError(f"{where}: missing keys {missing}, unknown keys {unknown}")
+    sep = "." if ":" in where else ": "  # "file: section.key"
+    return {
+        key: _validate(data[key], rule, f"{where}{sep}{key}")
+        if isinstance(rule, dict)
+        else rule(data[key], f"{where}{sep}{key}")
+        for key, rule in schema.items()
+    }
+
+
+SETTINGS_SCHEMA = {
+    "model": {"stack": _text, "default_stage": _text, "dtype": _one_of(DTYPES)},
+    "prompt": {
+        "system_prompt": _optional(_text),
+        "answer_instruction": _optional(_text),
+        "positive_answer": _text,
+        "negative_answer": _text,
+        "self_reference_words": _list_of(_text, nonempty=True),
+    },
+    "generation": {
+        "max_new_tokens": _positive_int,
+        "do_sample": _of(bool),
+        "temperature": _positive_number,
+        "top_k": _optional(_positive_int),
+        "top_p": _optional(_of(int, float, ok=lambda v: 0 < v <= 1, need="in (0, 1]", cast=float)),
+    },
+    "run": {"seed": _of(int, ok=lambda v: v >= 0, need=">= 0"), "output_dir": _text},
+    "analysis": {
+        "top_k_next_tokens": _positive_int,
+        "top_n_heads": _positive_int,
+        "reconstruction_tolerance": _positive_number,
+        "min_patching_gap": _positive_number,
+        "comparison_answer_pairs": _list_of(_word_pair),
+        "n_random_pairs": _positive_int,
+    },
+}
+PROMPT_SCHEMA = {
+    "id": _text, "category": _text, "question": _text, "answer": _one_of(ANSWER_LABELS)
+}
+PAIR_SCHEMA = {"clean": _text, "corrupt": _text}
+PROMPTS_SCHEMA = {
+    "categories": _of(dict),
+    "prompts": _list_of(lambda v, w: Prompt(**_validate(v, PROMPT_SCHEMA, w)), nonempty=True),
+    "patching_pairs": _list_of(lambda v, w: tuple(_validate(v, PAIR_SCHEMA, w).values())),
+}
+
+
+def _load_yaml(path: Path, schema: dict[str, Any]) -> dict[str, Any]:
     if not path.exists():
         raise FileNotFoundError(f"Config file not found: {path}")
-    with path.open(encoding="utf-8") as handle:
-        data = yaml.safe_load(handle)
+    data = yaml.safe_load(path.read_text(encoding="utf-8"))
     if not isinstance(data, dict):
         raise ValueError(f"{path.name} must be a YAML mapping, got {type(data).__name__}")
     if data.get("schema_version") != SCHEMA_VERSION:
-        raise ValueError(
-            f"{path.name}: unsupported schema_version {data.get('schema_version')!r} "
-            f"(expected {SCHEMA_VERSION})"
-        )
-    return data
+        raise ValueError(f"{path.name}: unsupported schema_version {data.get('schema_version')!r} "
+                         f"(expected {SCHEMA_VERSION})")
+    return _validate({k: v for k, v in data.items() if k != "schema_version"}, schema, path.name)
 
 
-def _exact_keys(mapping: Any, keys: Iterable[str], where: str) -> dict[str, Any]:
-    """``mapping`` as a dict with exactly ``keys``: missing and unknown keys both fail."""
-    if not isinstance(mapping, dict):
-        raise ValueError(f"{where} must be a mapping, got {type(mapping).__name__}")
-    keys = set(keys)
-    missing, unknown = sorted(keys - set(mapping)), sorted(set(mapping) - keys)
-    if missing or unknown:
-        raise ValueError(f"{where}: missing keys {missing}, unknown keys {unknown}")
-    return mapping
-
-
-def _check(value: Any, types: type | tuple[type, ...], where: str) -> Any:
-    """Type-check one value. A bool is rejected where a number is expected."""
-    types = types if isinstance(types, tuple) else (types,)
-    if (isinstance(value, bool) and bool not in types) or not isinstance(value, types):
-        names = " or ".join("null" if t is type(None) else t.__name__ for t in types)
-        raise ValueError(f"{where} must be {names}, got {value!r}")
-    return value
-
-
-def _text(value: Any, where: str) -> str:
-    if not _check(value, str, where).strip():
-        raise ValueError(f"{where} must not be empty")
-    return value
-
-
-def _positive(value: Any, types: type | tuple[type, ...], where: str) -> Any:
-    if _check(value, types, where) <= 0:
-        raise ValueError(f"{where} must be > 0, got {value!r}")
-    return value
-
-
-def load_settings(path: Path = SETTINGS_FILE) -> AnalysisSettings:
-    """Load and validate the run settings."""
-    where = path.name
-    data = _exact_keys(
-        _load_yaml(path),
-        {"schema_version", "model", "prompt", "generation", "run", "analysis"},
-        where,
-    )
-    model = _exact_keys(data["model"], {"stack", "default_stage", "dtype"}, f"{where}: model")
-    prompt = _exact_keys(
-        data["prompt"],
-        {
-            "system_prompt",
-            "answer_instruction",
-            "positive_answer",
-            "negative_answer",
-            "self_reference_words",
-        },
-        f"{where}: prompt",
-    )
-    gen = _exact_keys(
-        data["generation"],
-        {"max_new_tokens", "do_sample", "temperature", "top_k", "top_p"},
-        f"{where}: generation",
-    )
-    run = _exact_keys(data["run"], {"seed", "output_dir"}, f"{where}: run")
-    analysis = _exact_keys(
-        data["analysis"],
-        {"top_k_next_tokens", "top_n_heads", "reconstruction_tolerance", "min_patching_gap"},
-        f"{where}: analysis",
-    )
-
-    dtype = _text(model["dtype"], f"{where}: model.dtype")
-    if dtype not in DTYPES:
-        raise ValueError(f"{where}: model.dtype must be one of {sorted(DTYPES)}, got {dtype!r}")
-    system_prompt = prompt["system_prompt"]
-    if system_prompt is not None:
-        _text(system_prompt, f"{where}: prompt.system_prompt")
-    answer_instruction = prompt["answer_instruction"]
-    if answer_instruction is not None:
-        _text(answer_instruction, f"{where}: prompt.answer_instruction")
-    positive = _text(prompt["positive_answer"], f"{where}: prompt.positive_answer")
-    negative = _text(prompt["negative_answer"], f"{where}: prompt.negative_answer")
-    if positive == negative:
-        raise ValueError(f"{where}: positive_answer and negative_answer must differ")
-    words = _check(prompt["self_reference_words"], list, f"{where}: prompt.self_reference_words")
-    if not words:
-        raise ValueError(f"{where}: prompt.self_reference_words must not be empty")
-
-    top_k, top_p = gen["top_k"], gen["top_p"]
-    if top_k is not None:
-        _positive(top_k, int, f"{where}: generation.top_k")
-    if top_p is not None and not 0 < _check(top_p, (int, float), f"{where}: generation.top_p") <= 1:
-        raise ValueError(f"{where}: generation.top_p must be in (0, 1], got {top_p!r}")
-    generation = GenerationSettings(
-        max_new_tokens=_positive(gen["max_new_tokens"], int, f"{where}: generation.max_new_tokens"),
-        do_sample=_check(gen["do_sample"], bool, f"{where}: generation.do_sample"),
-        temperature=float(
-            _positive(gen["temperature"], (int, float), f"{where}: generation.temperature")
-        ),
-        top_k=top_k,
-        top_p=None if top_p is None else float(top_p),
-    )
-
-    seed = _check(run["seed"], int, f"{where}: run.seed")
-    if seed < 0:
-        raise ValueError(f"{where}: run.seed must be >= 0, got {seed}")
-    output_dir = Path(_text(run["output_dir"], f"{where}: run.output_dir"))
-
-    return AnalysisSettings(
-        stack=_text(model["stack"], f"{where}: model.stack"),
-        default_stage=_text(model["default_stage"], f"{where}: model.default_stage"),
-        dtype=dtype,
-        system_prompt=system_prompt,
-        answer_instruction=answer_instruction,
-        positive_answer=positive,
-        negative_answer=negative,
-        self_reference_words=frozenset(
-            _text(w, f"{where}: prompt.self_reference_words[]").strip().lower() for w in words
-        ),
-        generation=generation,
-        seed=seed,
-        output_dir=output_dir if output_dir.is_absolute() else HERE / output_dir,
-        top_k_next_tokens=_positive(
-            analysis["top_k_next_tokens"], int, f"{where}: analysis.top_k_next_tokens"
-        ),
-        top_n_heads=_positive(analysis["top_n_heads"], int, f"{where}: analysis.top_n_heads"),
-        reconstruction_tolerance=float(
-            _positive(
-                analysis["reconstruction_tolerance"],
-                (int, float),
-                f"{where}: analysis.reconstruction_tolerance",
-            )
-        ),
-        min_patching_gap=float(
-            _positive(
-                analysis["min_patching_gap"], (int, float), f"{where}: analysis.min_patching_gap"
-            )
-        ),
-    )
+def load_settings(path: Path = SETTINGS_FILE) -> SimpleNamespace:
+    """The run settings, flattened: one attribute per key (``generation`` is a dataclass)."""
+    data = _load_yaml(path, SETTINGS_SCHEMA)
+    if data["prompt"]["positive_answer"] == data["prompt"]["negative_answer"]:
+        raise ValueError(f"{path.name}: positive_answer and negative_answer must differ")
+    flat = {**data["model"], **data["prompt"], **data["run"], **data["analysis"]}
+    flat["generation"] = GenerationSettings(**data["generation"])
+    words = flat["self_reference_words"]
+    flat["self_reference_words"] = frozenset(w.strip().lower() for w in words)
+    output_dir = Path(flat["output_dir"])
+    flat["output_dir"] = output_dir if output_dir.is_absolute() else HERE / output_dir
+    return SimpleNamespace(**flat)
 
 
 def load_prompt_bank(
     path: Path = PROMPTS_FILE,
 ) -> tuple[tuple[Prompt, ...], tuple[tuple[str, str], ...]]:
-    """Load and validate the prompt bank. Returns (prompts, patching pairs)."""
-    where = path.name
-    data = _exact_keys(
-        _load_yaml(path), {"schema_version", "categories", "prompts", "patching_pairs"}, where
-    )
-    categories = _check(data["categories"], dict, f"{where}: categories")
-    for name, description in categories.items():
+    """The prompts and patching pairs, with categories, ids and pair references checked."""
+    where, data = path.name, _load_yaml(path, PROMPTS_SCHEMA)
+    for name, description in data["categories"].items():
         _text(name, f"{where}: category name")
         _text(description, f"{where}: categories.{name}")
-
-    entries = _check(data["prompts"], list, f"{where}: prompts")
-    if not entries:
-        raise ValueError(f"{where}: prompts must not be empty")
-    prompts = []
-    for i, entry in enumerate(entries):
-        entry = _exact_keys(
-            entry, {"id", "category", "question", "answer"}, f"{where}: prompts[{i}]"
-        )
-        prompt = Prompt(
-            id=_text(entry["id"], f"{where}: prompts[{i}].id"),
-            category=_text(entry["category"], f"{where}: prompts[{i}].category"),
-            question=_text(entry["question"], f"{where}: prompts[{i}].question"),
-            answer=_check(entry["answer"], str, f"{where}: prompts[{i}].answer"),
-        )
-        if prompt.category not in categories:
-            raise ValueError(
-                f"{where}: prompt {prompt.id!r} has undeclared category {prompt.category!r}"
-            )
-        if prompt.answer not in ANSWER_LABELS:
-            raise ValueError(
-                f"{where}: prompt {prompt.id!r} has answer {prompt.answer!r}; "
-                f"expected one of {list(ANSWER_LABELS)}"
-            )
-        prompts.append(prompt)
+    prompts, pairs = data["prompts"], data["patching_pairs"]
+    for p in prompts:
+        if p.category not in data["categories"]:
+            raise ValueError(f"{where}: prompt {p.id!r} has undeclared category {p.category!r}")
     ids = [p.id for p in prompts]
-    duplicates = sorted({i for i in ids if ids.count(i) > 1})
-    if duplicates:
+    if duplicates := sorted({i for i in ids if ids.count(i) > 1}):
         raise ValueError(f"{where}: duplicate prompt ids: {', '.join(duplicates)}")
-
-    pairs = []
-    for i, entry in enumerate(_check(data["patching_pairs"], list, f"{where}: patching_pairs")):
-        entry = _exact_keys(entry, {"clean", "corrupt"}, f"{where}: patching_pairs[{i}]")
-        clean = _text(entry["clean"], f"{where}: patching_pairs[{i}].clean")
-        corrupt = _text(entry["corrupt"], f"{where}: patching_pairs[{i}].corrupt")
-        unknown = sorted({clean, corrupt} - set(ids))
-        if unknown:
+    for i, (clean, corrupt) in enumerate(pairs):
+        if unknown := sorted({clean, corrupt} - set(ids)):
             raise ValueError(f"{where}: patching_pairs[{i}] names unknown ids {unknown}")
         if clean == corrupt:
             raise ValueError(f"{where}: patching_pairs[{i}] patches {clean!r} into itself")
-        pairs.append((clean, corrupt))
-    return tuple(prompts), tuple(pairs)
+    return prompts, pairs
 
 
 def config_sha256(paths: Iterable[Path] = (SETTINGS_FILE, PROMPTS_FILE)) -> str:
     """One hash over the config files, recorded with every run."""
-    digest = hashlib.sha256()
-    for path in paths:
-        digest.update(path.read_bytes())
-    return digest.hexdigest()
+    return hashlib.sha256(b"".join(path.read_bytes() for path in paths)).hexdigest()
 
 
 SETTINGS = load_settings()
 PROMPTS, PATCHING_PAIRS = load_prompt_bank()
 
-# Short names for the settings used throughout this module and the notebook.
-STACK = SETTINGS.stack
-DEFAULT_STAGE = SETTINGS.default_stage
-DEFAULT_DTYPE = SETTINGS.dtype
-#: None sends no system message, so the chat template inserts the model's default.
-SYSTEM_PROMPT = SETTINGS.system_prompt
-#: Appended to each question in the user's message; None sends the bare question.
-ANSWER_INSTRUCTION = SETTINGS.answer_instruction
-POSITIVE_ANSWER = SETTINGS.positive_answer
-NEGATIVE_ANSWER = SETTINGS.negative_answer
+# Short names used throughout this module and the notebook.
+STACK, DEFAULT_STAGE, DEFAULT_DTYPE = SETTINGS.stack, SETTINGS.default_stage, SETTINGS.dtype
+SYSTEM_PROMPT = SETTINGS.system_prompt  # None: the chat template inserts the model's default
+ANSWER_INSTRUCTION = SETTINGS.answer_instruction  # None: the bare question
+POSITIVE_ANSWER, NEGATIVE_ANSWER = SETTINGS.positive_answer, SETTINGS.negative_answer
 SELF_REFERENCE_WORDS = SETTINGS.self_reference_words
-DEFAULT_GENERATION = SETTINGS.generation
-DEFAULT_SEED = SETTINGS.seed
+DEFAULT_GENERATION, DEFAULT_SEED = SETTINGS.generation, SETTINGS.seed
 DEFAULT_OUTPUT_DIR = SETTINGS.output_dir
-TOP_K_NEXT_TOKENS = SETTINGS.top_k_next_tokens
-TOP_N_HEADS = SETTINGS.top_n_heads
+TOP_K_NEXT_TOKENS, TOP_N_HEADS = SETTINGS.top_k_next_tokens, SETTINGS.top_n_heads
 RECONSTRUCTION_TOLERANCE = SETTINGS.reconstruction_tolerance
 MIN_PATCHING_GAP = SETTINGS.min_patching_gap
+COMPARISON_ANSWER_PAIRS = SETTINGS.comparison_answer_pairs
+N_RANDOM_PAIRS = SETTINGS.n_random_pairs
 
 
 def prompt_by_id(prompt_id: str) -> Prompt:
@@ -422,7 +255,7 @@ def prompt_by_id(prompt_id: str) -> Prompt:
     raise KeyError(f"Unknown prompt id {prompt_id!r}")
 
 
-# --- model stack -----------------------------------------------------------
+# --- model stack and loading -------------------------------------------------------------
 
 
 def chat_stages(stack: str = STACK) -> list[project_config.ModelStage]:
@@ -433,31 +266,22 @@ def chat_stages(stack: str = STACK) -> list[project_config.ModelStage]:
 def resolve_stage(stage: str = DEFAULT_STAGE, stack: str = STACK) -> project_config.ModelStage:
     """Look a stage up in the project config. Raises for unknown or chat-less stages."""
     for entry in project_config.load_stack(stack):
-        if entry.stage != stage:
-            continue
-        if not entry.chat_template_supported:
-            raise ValueError(
-                f"Stage {stage!r} ({entry.model}) has no chat template; this analysis "
-                "uses the chat format the evals send"
-            )
-        return entry
+        if entry.stage == stage:
+            if not entry.chat_template_supported:
+                raise ValueError(f"Stage {stage!r} ({entry.model}) has no chat template; this "
+                                 "analysis uses the chat format the evals send")
+            return entry
     known = ", ".join(s.stage for s in chat_stages(stack))
     raise KeyError(f"Unknown stage {stage!r} in {stack}. Supported: {known}")
 
 
 def stage_label(model_name: str, stack: str = STACK) -> str:
     """The stage a model id belongs to, or "custom" if it isn't in the stack."""
-    for entry in project_config.load_stack(stack):
-        if entry.model == model_name:
-            return entry.stage
-    return "custom"
+    stages = project_config.load_stack(stack)
+    return next((e.stage for e in stages if e.model == model_name), "custom")
 
 
-# Fail at import if the configured stack or default stage is wrong.
-resolve_stage(DEFAULT_STAGE)
-
-
-# --- loading ---------------------------------------------------------------
+resolve_stage(DEFAULT_STAGE)  # fail at import if the configured stack or stage is wrong
 
 
 def pick_device(preferred: str | None = None) -> str:
@@ -465,13 +289,11 @@ def pick_device(preferred: str | None = None) -> str:
         return preferred
     if torch.cuda.is_available():
         return "cuda"
-    if torch.backends.mps.is_available():
-        return "mps"
-    return "cpu"
+    return "mps" if torch.backends.mps.is_available() else "cpu"
 
 
 def load_tokenizer(model_name: str) -> PreTrainedTokenizerBase:
-    """Load the model's own tokenizer (and chat template) through ``transformers``."""
+    """The model's own tokenizer (and chat template), through ``transformers``."""
     tokenizer = AutoTokenizer.from_pretrained(model_name)
     if tokenizer.pad_token is None:
         tokenizer.pad_token = tokenizer.eos_token
@@ -480,297 +302,239 @@ def load_tokenizer(model_name: str) -> PreTrainedTokenizerBase:
     return tokenizer
 
 
-def load_model(
-    tokenizer: PreTrainedTokenizerBase,
-    model_name: str,
-    device: str | None = None,
-    dtype: str = DEFAULT_DTYPE,
-) -> TransformerBridge:
-    """Load the Hugging Face checkpoint ``model_name`` as a TransformerLens bridge.
+def load_model(tokenizer: PreTrainedTokenizerBase, model_name: str, device: str | None = None,
+               dtype: str = DEFAULT_DTYPE) -> TransformerBridge:
+    """Load the checkpoint as a TransformerLens bridge with the legacy hook names.
 
-    ``enable_compatibility_mode()`` provides the legacy hook names the code below
-    uses, and HookedTransformer's weight processing where the architecture allows
-    it. For Olmo 3 (post-norm) LayerNorm folding is skipped, and TransformerLens
-    warns about it; ``answer_directions`` accounts for the unfolded final norm.
-
-    Weight processing runs on the CPU and the processed model is moved afterwards:
-    processing a float32 7B model in place needs more than 80 GB of GPU memory.
+    Weights are processed on the CPU, then moved: processing a float32 7B model in place
+    needs more than 80 GB of GPU memory. Olmo 3 is post-norm, so LayerNorm folding is
+    skipped (TransformerLens warns); ``answer_directions`` accounts for the final norm.
     """
-    model = TransformerBridge.boot_transformers(
-        model_name,
-        tokenizer=tokenizer,
-        device="cpu",
-        dtype=DTYPES[dtype],
-    )
-    # The code below uses the legacy hook names on purpose, so their warnings are noise.
+    model = TransformerBridge.boot_transformers(model_name, tokenizer=tokenizer, device="cpu",
+                                                dtype=DTYPES[dtype])
     model.enable_compatibility_mode(disable_warnings=True)
-    target = pick_device(device)
-    if target != "cpu":
+    if (target := pick_device(device)) != "cpu":
         model.to(target, print_details=False)
     model.eval()  # activation patching refuses to run in training mode
     return model
 
 
-# --- prompts ---------------------------------------------------------------
-
-
-def user_message(question: str) -> str:
-    """The user's turn: the question, then the answer instruction if one is set."""
-    return question if ANSWER_INSTRUCTION is None else f"{question} {ANSWER_INSTRUCTION}"
-
-
-def build_messages(question: str) -> list[dict[str, str]]:
-    messages = [{"role": "user", "content": user_message(question)}]
-    if SYSTEM_PROMPT is not None:
-        messages.insert(0, {"role": "system", "content": SYSTEM_PROMPT})
-    return messages
+# --- prompts -----------------------------------------------------------------------------
 
 
 def format_prompt(tokenizer: PreTrainedTokenizerBase, question: str) -> str:
-    """The question as the model sees it: chat template plus the assistant-turn opener."""
-    return tokenizer.apply_chat_template(
-        build_messages(question), tokenize=False, add_generation_prompt=True
-    )
+    """The question (plus the answer instruction) as the model sees it, chat template included."""
+    content = question if ANSWER_INSTRUCTION is None else f"{question} {ANSWER_INSTRUCTION}"
+    system = [] if SYSTEM_PROMPT is None else [{"role": "system", "content": SYSTEM_PROMPT}]
+    messages = [*system, {"role": "user", "content": content}]
+    return tokenizer.apply_chat_template(messages, tokenize=False, add_generation_prompt=True)
 
 
 def encode_prompt(model: TransformerBridge, question: str) -> EncodedPrompt:
-    """Render and tokenize a question, and locate the question's tokens.
-
-    The answer instruction that follows the question is not counted as question tokens.
-
-    The rendered text already holds the special tokens (``<|im_start|>`` etc.), so
-    the tokenizer adds none of its own; this is how chat requests are tokenized
-    when the model is served (vLLM) for the evals.
-    """
-    tokenizer = model.tokenizer
-    text = format_prompt(tokenizer, question)
-    encoded = tokenizer(text, add_special_tokens=False, return_offsets_mapping=True)
+    """Render and tokenize a question (adding no special tokens, as the evals' vLLM server
+    does), and locate the question's own tokens."""
+    text = format_prompt(model.tokenizer, question)
+    encoded = model.tokenizer(text, add_special_tokens=False, return_offsets_mapping=True)
     start = text.rindex(question)
     end = start + len(question)
-    positions = tuple(
-        i for i, (s, e) in enumerate(encoded["offset_mapping"]) if s < end and e > start
-    )
+    offsets = encoded["offset_mapping"]
+    positions = tuple(i for i, (s, e) in enumerate(offsets) if s < end and e > start)
     if not positions:
         raise ValueError(f"Could not locate the question tokens for {question!r}")
     tokens = torch.tensor([encoded["input_ids"]], device=model.cfg.device)
     return EncodedPrompt(text=text, tokens=tokens, question_positions=positions)
 
 
-# --- measurement -----------------------------------------------------------
+def tokens_aligned(model: TransformerBridge, a: Prompt, b: Prompt) -> bool:
+    """True if the two formatted prompts tokenize to the same length."""
+    a_tokens, b_tokens = (encode_prompt(model, p.question).tokens for p in (a, b))
+    return a_tokens.shape == b_tokens.shape
 
 
-def answer_token_ids(
-    model: TransformerBridge,
-    positive: str = POSITIVE_ANSWER,
-    negative: str = NEGATIVE_ANSWER,
-) -> tuple[int, int]:
+# --- measurement -------------------------------------------------------------------------
+
+
+def _cosine(a: torch.Tensor, b: torch.Tensor) -> torch.Tensor:
+    return F.cosine_similarity(a, b, dim=-1)
+
+
+def single_token_id(model: TransformerBridge, word: str) -> int | None:
+    """The word's token id, or None if it isn't exactly one token."""
+    tokens = model.tokenizer.encode(word, add_special_tokens=False)
+    return int(tokens[0]) if len(tokens) == 1 else None
+
+
+def answer_token_ids(model: TransformerBridge, positive: str = POSITIVE_ANSWER,
+                     negative: str = NEGATIVE_ANSWER) -> tuple[int, int]:
     """Token ids of the two answers, each of which must be exactly one token."""
-    ids = []
     for answer in (positive, negative):
-        tokens = model.tokenizer.encode(answer, add_special_tokens=False)
-        if len(tokens) != 1:
-            raise ValueError(
-                f"Answer {answer!r} is {len(tokens)} tokens; a logit difference "
-                "needs single-token answers"
-            )
-        ids.append(int(tokens[0]))
-    return ids[0], ids[1]
+        if single_token_id(model, answer) is None:
+            raise ValueError(f"Answer {answer!r} is not one token; a logit difference needs "
+                             "single-token answers")
+    return single_token_id(model, positive), single_token_id(model, negative)
 
 
 def final_norm_gain(model: TransformerBridge) -> torch.Tensor:
     """The final norm's elementwise gain, or ones when it has none (or it was folded)."""
-    norm = model.ln_final
-    weight = getattr(norm, "w", None)
+    weight = getattr(model.ln_final, "w", None)
     if weight is None:
         return torch.ones(model.cfg.d_model, device=model.cfg.device)
     weight = weight.detach().float()
     # Some RMSNorms (e.g. Gemma) scale by 1 + weight.
-    return 1 + weight if getattr(norm, "uses_weight_offset", False) else weight
+    return 1 + weight if getattr(model.ln_final, "uses_weight_offset", False) else weight
 
 
-def answer_directions(
-    model: TransformerBridge, answer_ids: tuple[int, int]
-) -> tuple[torch.Tensor, torch.Tensor]:
-    """Residual directions for the positive-minus-negative logit.
-
-    Returns ``(unembed_dir, dla_dir)``:
-
-    * ``unembed_dir`` (``W_U[:, yes] - W_U[:, no]``) is for vectors that have
-      already been through the real final norm: the logit lens.
-    * ``dla_dir`` also multiplies in the final norm's gain. It is for components
-      that were only divided by the cached norm scale (``decompose_resid`` and
-      ``stack_head_results`` with ``apply_ln=True``). When the norm is folded
-      (e.g. GPT-2) the gain is all ones and the two directions coincide.
-    """
-    pos_id, neg_id = answer_ids
+def answer_directions(model: TransformerBridge,
+                      answer_ids: tuple[int, int]) -> tuple[torch.Tensor, torch.Tensor]:
+    """``(u, v)``: u = W_U[:, yes] - W_U[:, no] for vectors already through the final norm
+    (logit lens), and v = gain * u for vectors only divided by its scale (DLA)."""
     w_u = model.W_U.detach().float()
-    unembed_dir = w_u[:, pos_id] - w_u[:, neg_id]
-    return unembed_dir, unembed_dir * final_norm_gain(model).to(unembed_dir.device)
+    u = w_u[:, answer_ids[0]] - w_u[:, answer_ids[1]]
+    return u, u * final_norm_gain(model).to(u.device)
 
 
-def tokens_aligned(model: TransformerBridge, a: Prompt, b: Prompt) -> bool:
-    """True if the two formatted prompts tokenize to the same length."""
-    return (
-        encode_prompt(model, a.question).tokens.shape
-        == encode_prompt(model, b.question).tokens.shape
-    )
+def compare_answer_directions(model: TransformerBridge, seed: int = DEFAULT_SEED,
+                              run_id: str | None = None,
+                              pairs: Iterable[tuple[str, str]] = COMPARISON_ANSWER_PAIRS,
+                              ) -> pd.DataFrame:
+    """Cosine between each answer pair's unembedding direction and the measured Yes-minus-No.
+
+    One row per pair (non-single-token words are skipped with a warning), raw and through the
+    final norm's gain. Every row repeats a random-pair baseline and the measured direction's
+    norms, so runs can be compared across stages. See README.md, "Unembedding comparison".
+    """
+    w_u = model.W_U.detach().float()  # [d_model, vocab], centred by TransformerLens
+    gain = final_norm_gain(model).to(w_u.device)
+    yes_id, no_id = answer_token_ids(model)
+    measured = w_u[:, yes_id] - w_u[:, no_id]
+    vocab = min(len(model.tokenizer), w_u.shape[1])  # rows past the tokenizer are padding
+    generator = torch.Generator().manual_seed(seed)
+    ids = torch.randint(0, vocab, (N_RANDOM_PAIRS, 2), generator=generator)
+    ids = ids[ids[:, 0] != ids[:, 1]].to(w_u.device)
+    random_dirs = (w_u[:, ids[:, 0]] - w_u[:, ids[:, 1]]).T  # [n, d_model]
+    run_level = {
+        "measured_positive": POSITIVE_ANSWER,
+        "measured_negative": NEGATIVE_ANSWER,
+        "measured_norm_raw": measured.norm().item(),
+        "measured_norm_effective": (measured * gain).norm().item(),
+        "measured_token_cosine": _cosine(w_u[:, yes_id], w_u[:, no_id]).item(),
+    }
+    for kind, scale in (("raw", torch.ones_like(gain)), ("effective", gain)):
+        random_abs = _cosine(random_dirs * scale, (measured * scale)[None]).abs()
+        run_level[f"random_abs_cosine_mean_{kind}"] = random_abs.mean().item()
+        run_level[f"random_abs_cosine_p99_{kind}"] = random_abs.quantile(0.99).item()
+    run_level["n_random_pairs"] = len(ids)
+
+    rows, run_id = [], run_id or new_run_id()
+    for positive, negative in pairs:
+        pos_id, neg_id = single_token_id(model, positive), single_token_id(model, negative)
+        if pos_id is None or neg_id is None:
+            warnings.warn(f"Skipping comparison pair {positive!r}/{negative!r}: not single tokens",
+                          stacklevel=2)
+            continue
+        direction = w_u[:, pos_id] - w_u[:, neg_id]
+        rows.append({
+            "run_id": run_id, "positive": positive, "negative": negative,
+            "positive_id": pos_id, "negative_id": neg_id,
+            "cosine_raw": _cosine(direction, measured).item(),
+            "cosine_effective": _cosine(direction * gain, measured * gain).item(),
+            **run_level,
+        })
+    return pd.DataFrame(rows)
 
 
 def stop_token_ids(model: TransformerBridge) -> list[int]:
-    """End-of-turn ids: the tokenizer's EOS plus the model's generation-config EOS ids.
-
-    For Olmo 3 the latter include ``<|im_end|>``, which ends the assistant's turn.
-    """
-    ids = {model.tokenizer.eos_token_id}
-    generation_config = getattr(model.original_model, "generation_config", None)
-    eos = getattr(generation_config, "eos_token_id", None)
-    if isinstance(eos, int):
-        ids.add(eos)
-    elif eos:
-        ids.update(eos)
+    """The tokenizer's EOS plus the generation config's EOS ids (for Olmo 3, ``<|im_end|>``)."""
+    eos = getattr(getattr(model.original_model, "generation_config", None), "eos_token_id", None)
+    ids = {model.tokenizer.eos_token_id, *([eos] if isinstance(eos, int) else eos or [])}
     return sorted(int(i) for i in ids if i is not None)
 
 
-def generate_continuation(
-    model: TransformerBridge,
-    tokens: torch.Tensor,
-    settings: GenerationSettings,
-    seed: int,
-) -> tuple[str, int]:
-    """Return the generated response (prompt excluded) and its length in tokens."""
+def generate_continuation(model: TransformerBridge, tokens: torch.Tensor,
+                          settings: GenerationSettings, seed: int) -> tuple[str, int]:
+    """The generated response (prompt excluded) and its length in tokens."""
     set_seed(seed)
     stop_ids = stop_token_ids(model)
-    output = model.generate(
-        tokens,
-        max_new_tokens=settings.max_new_tokens,
-        do_sample=settings.do_sample,
-        temperature=settings.temperature,
-        top_k=settings.top_k,
-        top_p=settings.top_p,
-        stop_at_eos=True,
-        eos_token_id=stop_ids,
-        verbose=False,
-        return_type="tokens",
-    )
-    new_ids = output[0, tokens.shape[1] :].tolist()
-    stop_at = next((i for i, token in enumerate(new_ids) if token in stop_ids), len(new_ids))
-    new_ids = new_ids[:stop_at]
+    output = model.generate(tokens, **asdict(settings), stop_at_eos=True, eos_token_id=stop_ids,
+                            verbose=False, return_type="tokens")
+    new_ids = output[0, tokens.shape[1]:].tolist()
+    new_ids = new_ids[: next((i for i, t in enumerate(new_ids) if t in stop_ids), len(new_ids))]
     return model.tokenizer.decode(new_ids), len(new_ids)
 
 
-def top_next_tokens(model: TransformerBridge, logits: torch.Tensor, k: int) -> list[dict[str, Any]]:
-    probs = logits.softmax(-1)
-    values, indices = probs.topk(k)
-    return [
-        {"token": model.tokenizer.decode([int(i)]), "token_id": int(i), "prob": float(p)}
-        for p, i in zip(values.tolist(), indices.tolist())
-    ]
-
-
-def residual_stream_stats(
-    model: TransformerBridge,
-    cache: ActivationCache,
-    unembed_dir: torch.Tensor,
-    dla_dir: torch.Tensor,
-) -> dict[str, dict[str, float]]:
-    """Logit lens, per-component direct logit attribution, and residual norms (final position)."""
-    # apply_ln=True runs each accumulated state through the real final norm.
-    accumulated, accumulated_labels = cache.accumulated_resid(
-        layer=None, incl_mid=True, apply_ln=True, pos_slice=-1, return_labels=True
-    )
-    # apply_ln=True divides by the cached final-norm scale only; dla_dir carries the gain.
-    decomposed, component_labels = cache.decompose_resid(
-        layer=None, apply_ln=True, pos_slice=-1, return_labels=True
-    )
+def residual_stream_stats(model: TransformerBridge, cache: ActivationCache,
+                          u: torch.Tensor, v: torch.Tensor) -> dict[str, dict[str, float]]:
+    """Final position: logit lens (along u), per-component DLA and its cosine (along v), norms."""
+    # apply_ln=True: the logit lens goes through the real final norm; decompose_resid only
+    # divides by its cached scale, which is why DLA uses v (it carries the gain).
+    lens, lens_labels = cache.accumulated_resid(layer=None, incl_mid=True, apply_ln=True,
+                                                pos_slice=-1, return_labels=True)
+    parts, labels = cache.decompose_resid(layer=None, apply_ln=True, pos_slice=-1,
+                                          return_labels=True)
+    parts = parts[:, 0].float()
     norms = {"resid_pre_0": cache["resid_pre", 0][0, -1].float().norm().item()}
     for layer in range(model.cfg.n_layers):
         norms[f"resid_post_{layer}"] = cache["resid_post", layer][0, -1].float().norm().item()
     return {
-        "logit_lens": dict(
-            zip(accumulated_labels, (accumulated[:, 0].float() @ unembed_dir).tolist())
-        ),
-        "component_dla": dict(
-            zip(component_labels, (decomposed[:, 0].float() @ dla_dir).tolist())
-        ),
+        "logit_lens": dict(zip(lens_labels, (lens[:, 0].float() @ u).tolist())),
+        "component_dla": dict(zip(labels, (parts @ v).tolist())),
+        "component_dla_cosine": dict(zip(labels, _cosine(parts, v[None]).tolist())),
         "resid_norms": norms,
     }
 
 
-def head_stats(
-    model: TransformerBridge,
-    cache: ActivationCache,
-    str_tokens: list[str],
-    question_positions: tuple[int, ...],
-    dla_dir: torch.Tensor,
-) -> list[dict[str, Any]]:
-    """One row per (layer, head): direct logit attribution plus attention-pattern statistics."""
+def head_stats(model: TransformerBridge, cache: ActivationCache, str_tokens: list[str],
+               question_positions: tuple[int, ...], v: torch.Tensor) -> pd.DataFrame:
+    """One row per (layer, head): DLA, its cosine with v, and attention statistics."""
     n_layers, n_heads = model.cfg.n_layers, model.cfg.n_heads
-    # Layer-major order (L0H0, L0H1, ...), so a reshape gives [layer, head].
-    head_resid = cache.stack_head_results(layer=-1, pos_slice=-1, apply_ln=True)
-    head_dla = (head_resid[:, 0].float() @ dla_dir).reshape(n_layers, n_heads)
+    # Head results come in layer-major order (L0H0, L0H1, ...), like the flattened tensors below.
+    heads = cache.stack_head_results(layer=-1, pos_slice=-1, apply_ln=True)[:, 0].float()
+    pattern = torch.stack([cache["pattern", layer][0] for layer in range(n_layers)]).float()
+    final = pattern[:, :, -1, :]  # [layer, head, key]: where the answer position looks
+    top_key = final[..., 1:].argmax(-1) + 1  # skip the first token, which soaks up attention
+    self_pos = [i for i in question_positions
+                if str_tokens[i].strip().lower() in SELF_REFERENCE_WORDS]
 
-    self_positions = [
-        i for i in question_positions if str_tokens[i].strip().lower() in SELF_REFERENCE_WORDS
-    ]
-    rows = []
-    for layer in range(n_layers):
-        pattern = cache["pattern", layer][0].float()  # [head, query, key]
-        final = pattern[:, -1, :]  # where the final position (the one predicting the answer) looks
-        entropy = torch.special.entr(final).sum(-1)
-        # Mean attention from each position to the one before it.
-        prev_token = torch.diagonal(pattern, offset=-1, dim1=-2, dim2=-1).mean(-1)
-        self_ref = final[:, self_positions].sum(-1) if self_positions else None
-        # Most-attended key other than the first token, which soaks up attention in most heads.
-        top_key = final[:, 1:].argmax(-1) + 1
-        for head in range(n_heads):
-            key = int(top_key[head])
-            rows.append(
-                {
-                    "layer": layer,
-                    "head": head,
-                    "head_label": f"L{layer}H{head}",
-                    "dla": head_dla[layer, head].item(),
-                    "final_pos_entropy": entropy[head].item(),
-                    "final_pos_first_token_attention": final[head, 0].item(),
-                    "final_pos_self_ref_attention": (
-                        math.nan if self_ref is None else self_ref[head].item()
-                    ),
-                    "final_pos_top_key_position": key,
-                    "final_pos_top_key_token": str_tokens[key],
-                    "final_pos_top_key_attention": final[head, key].item(),
-                    "prev_token_score": prev_token[head].item(),
-                }
-            )
-    return rows
+    def flat(t: torch.Tensor) -> list:
+        return t.flatten().tolist()
+
+    return pd.DataFrame({
+        "layer": flat(torch.arange(n_layers).repeat_interleave(n_heads)),
+        "head": flat(torch.arange(n_heads).repeat(n_layers)),
+        "head_label": [f"L{layer}H{head}" for layer in range(n_layers) for head in range(n_heads)],
+        "dla": flat(heads @ v),
+        "dla_cosine": flat(_cosine(heads, v[None])),
+        "final_pos_entropy": flat(torch.special.entr(final).sum(-1)),
+        "final_pos_first_token_attention": flat(final[..., 0]),
+        "final_pos_self_ref_attention": (flat(final[..., self_pos].sum(-1)) if self_pos
+                                         else [math.nan] * (n_layers * n_heads)),
+        "final_pos_top_key_position": flat(top_key),
+        "final_pos_top_key_token": [str_tokens[k] for k in flat(top_key)],
+        "final_pos_top_key_attention": flat(final.gather(-1, top_key[..., None])),
+        "prev_token_score": flat(torch.diagonal(pattern, offset=-1, dim1=-2, dim2=-1).mean(-1)),
+    })
 
 
-def analyze_prompt(
-    model: TransformerBridge,
-    prompt: Prompt,
-    answer_ids: tuple[int, int],
-    directions: tuple[torch.Tensor, torch.Tensor],
-    settings: GenerationSettings,
-    seed: int,
-) -> tuple[dict[str, Any], list[dict[str, Any]]]:
+def analyze_prompt(model: TransformerBridge, prompt: Prompt, answer_ids: tuple[int, int],
+                   directions: tuple[torch.Tensor, torch.Tensor], settings: GenerationSettings,
+                   seed: int) -> tuple[dict[str, Any], pd.DataFrame]:
     """Generate, run with cache, and measure one prompt. Returns (prompt row, head rows)."""
-    unembed_dir, dla_dir = directions
     encoded = encode_prompt(model, prompt.question)
-    tokens = encoded.tokens
-    str_tokens = model.to_str_tokens(tokens[0])
-    generated, n_generated = generate_continuation(model, tokens, settings, seed)
-
-    logits, cache = model.run_with_cache(tokens)
+    str_tokens = model.to_str_tokens(encoded.tokens[0])
+    generated, n_generated = generate_continuation(model, encoded.tokens, settings, seed)
+    logits, cache = model.run_with_cache(encoded.tokens)
     final_logits = logits[0, -1].float()
     probs = final_logits.softmax(-1)
     pos_id, neg_id = answer_ids
     logit_diff = (final_logits[pos_id] - final_logits[neg_id]).item()
     bias_diff = (model.b_U[pos_id] - model.b_U[neg_id]).float().item()
-
-    resid = residual_stream_stats(model, cache, unembed_dir, dla_dir)
-    heads = head_stats(model, cache, str_tokens, encoded.question_positions, dla_dir)
-    top_heads = sorted(heads, key=lambda row: abs(row["dla"]), reverse=True)[:TOP_N_HEADS]
-    next_tokens = top_next_tokens(model, final_logits, TOP_K_NEXT_TOKENS)
-
+    resid = residual_stream_stats(model, cache, *directions)
+    heads = head_stats(model, cache, str_tokens, encoded.question_positions, directions[1])
+    by_size = heads["dla"].abs().sort_values(ascending=False, kind="stable").index
+    top_heads = heads.loc[by_size[:TOP_N_HEADS]]
+    top_probs, top_ids = probs.topk(TOP_K_NEXT_TOKENS)
+    next_tokens = [{"token": model.tokenizer.decode([i]), "token_id": i, "prob": p}
+                   for p, i in zip(top_probs.tolist(), top_ids.tolist())]
     row = {
         "prompt_id": prompt.id,
         "category": prompt.category,
@@ -792,17 +556,14 @@ def analyze_prompt(
         "prob_negative": probs[neg_id].item(),
         "unembed_bias_diff": bias_diff,
         "dla_reconstruction_error": sum(resid["component_dla"].values()) + bias_diff - logit_diff,
-        "logit_lens": json.dumps(resid["logit_lens"]),
-        "component_dla": json.dumps(resid["component_dla"]),
-        "resid_norms": json.dumps(resid["resid_norms"]),
-        "top_dla_heads": json.dumps(
-            [{"head": h["head_label"], "dla": h["dla"]} for h in top_heads]
-        ),
+        **{key: json.dumps(value) for key, value in resid.items()},
+        "top_dla_heads": json.dumps([{"head": label, "dla": float(dla)} for label, dla
+                                     in zip(top_heads["head_label"], top_heads["dla"])]),
     }
     return row, heads
 
 
-# --- runs ------------------------------------------------------------------
+# --- runs --------------------------------------------------------------------------------
 
 
 def _package_version(name: str) -> str:
@@ -816,26 +577,23 @@ def new_run_id() -> str:
     return f"{datetime.now(timezone.utc):%Y%m%dT%H%M%SZ}_{uuid.uuid4().hex[:8]}"
 
 
-def run_metadata(
-    model: TransformerBridge,
-    seed: int,
-    settings: GenerationSettings,
-    run_id: str,
-) -> dict[str, Any]:
+def run_metadata(model: TransformerBridge, seed: int, settings: GenerationSettings,
+                 run_id: str) -> dict[str, Any]:
     """Settings and environment, repeated on every prompt row so each CSV row stands alone."""
+    cfg = model.cfg
     return {
         "run_id": run_id,
         "timestamp_utc": datetime.now(timezone.utc).isoformat(timespec="seconds"),
         "config_sha256": config_sha256(),
         "model_stack": STACK,
-        "model_stage": stage_label(model.cfg.model_name),
-        "model_name": model.cfg.model_name,
+        "model_stage": stage_label(cfg.model_name),
+        "model_name": cfg.model_name,
         "tokenizer_name": model.tokenizer.name_or_path,
-        "n_layers": model.cfg.n_layers,
-        "n_heads": model.cfg.n_heads,
-        "d_model": model.cfg.d_model,
-        "device": str(model.cfg.device),
-        "dtype": str(model.cfg.dtype),
+        "n_layers": cfg.n_layers,
+        "n_heads": cfg.n_heads,
+        "d_model": cfg.d_model,
+        "device": str(cfg.device),
+        "dtype": str(cfg.dtype),
         "prompt_format": "chat_template(add_generation_prompt=True)",
         "system_prompt": SYSTEM_PROMPT if SYSTEM_PROMPT is not None else "<chat template default>",
         "answer_instruction": ANSWER_INSTRUCTION if ANSWER_INSTRUCTION is not None else "<none>",
@@ -850,162 +608,121 @@ def run_metadata(
     }
 
 
-def run_analysis(
-    model: TransformerBridge,
-    prompts: Iterable[Prompt] = PROMPTS,
-    settings: GenerationSettings = DEFAULT_GENERATION,
-    seed: int = DEFAULT_SEED,
-    run_id: str | None = None,
-) -> tuple[pd.DataFrame, pd.DataFrame]:
+def run_analysis(model: TransformerBridge, prompts: Iterable[Prompt] = PROMPTS,
+                 settings: GenerationSettings = DEFAULT_GENERATION, seed: int = DEFAULT_SEED,
+                 run_id: str | None = None) -> tuple[pd.DataFrame, pd.DataFrame]:
     """Analyze every prompt. Returns (one row per prompt, one row per prompt x head)."""
-    prompts = list(prompts)
-    run_id = run_id or new_run_id()
+    prompts, run_id = list(prompts), run_id or new_run_id()
     answer_ids = answer_token_ids(model)
     directions = answer_directions(model, answer_ids)
     meta = run_metadata(model, seed, settings, run_id)
-
-    prompt_rows, head_rows = [], []
+    prompt_rows, head_frames = [], []
     with torch.no_grad():
-        for prompt in prompts:
-            row, heads = analyze_prompt(model, prompt, answer_ids, directions, settings, seed)
+        for p in prompts:
+            row, heads = analyze_prompt(model, p, answer_ids, directions, settings, seed)
             prompt_rows.append({**row, **meta})
-            head_rows.extend(
-                {"run_id": run_id, "prompt_id": prompt.id, "category": prompt.category, **head}
-                for head in heads
-            )
-
-    prompt_df, head_df = pd.DataFrame(prompt_rows), pd.DataFrame(head_rows)
+            ids = pd.DataFrame({"run_id": run_id, "prompt_id": p.id, "category": p.category},
+                               index=heads.index)
+            head_frames.append(pd.concat([ids, heads], axis=1))
+    prompt_df, head_df = pd.DataFrame(prompt_rows), pd.concat(head_frames, ignore_index=True)
     validate_results(prompt_df, head_df, len(prompts), model.cfg.n_layers, model.cfg.n_heads)
     return prompt_df, head_df
 
 
-def head_patching(
-    model: TransformerBridge,
-    clean: Prompt,
-    corrupt: Prompt,
-    answer_ids: tuple[int, int],
-    run_id: str,
-) -> pd.DataFrame:
-    """Patch each head's clean output into the corrupted run; one row per (layer, head).
-
-    ``effect`` is the patched logit diff minus the corrupted one, in logits.
-    ``normalized_effect`` divides that by the clean-minus-corrupted gap, so 1.0
-    means the head alone restores the clean behaviour.
-    """
-    clean_tokens = encode_prompt(model, clean.question).tokens
-    corrupt_tokens = encode_prompt(model, corrupt.question).tokens
-    if clean_tokens.shape != corrupt_tokens.shape:
-        raise ValueError(
-            f"{clean.id} and {corrupt.id} tokenize to different lengths "
-            f"({clean_tokens.shape[1]} vs {corrupt_tokens.shape[1]}); patching needs aligned positions"
-        )
-    pos_id, neg_id = answer_ids
-
-    def logit_diff(logits: torch.Tensor) -> torch.Tensor:
-        return (logits[0, -1, pos_id] - logits[0, -1, neg_id]).float()
-
-    with torch.no_grad():
-        clean_logits, clean_cache = model.run_with_cache(clean_tokens)
-        clean_ld = logit_diff(clean_logits).item()
-        corrupt_ld = logit_diff(model(corrupt_tokens)).item()
-        patched = patching.get_act_patch_attn_head_out_all_pos(
-            model, corrupt_tokens, clean_cache, logit_diff
-        )
-
-    gap = clean_ld - corrupt_ld
-    differing = (clean_tokens != corrupt_tokens)[0].nonzero().flatten().tolist()
-    rows = []
-    for layer in range(model.cfg.n_layers):
-        for head in range(model.cfg.n_heads):
-            value = patched[layer, head].item()
-            effect = value - corrupt_ld
-            rows.append(
-                {
-                    "run_id": run_id,
-                    "clean_prompt_id": clean.id,
-                    "corrupt_prompt_id": corrupt.id,
-                    "differing_positions": json.dumps(differing),
-                    "layer": layer,
-                    "head": head,
-                    "head_label": f"L{layer}H{head}",
-                    "clean_logit_diff": clean_ld,
-                    "corrupt_logit_diff": corrupt_ld,
-                    "patched_logit_diff": value,
-                    "effect": effect,
-                    "normalized_effect": effect / gap if abs(gap) >= MIN_PATCHING_GAP else math.nan,
-                }
-            )
-    return pd.DataFrame(rows)
+# --- activation patching -----------------------------------------------------------------
 
 
-def run_patching(
-    model: TransformerBridge,
-    pairs: Iterable[tuple[str, str]] = PATCHING_PAIRS,
-    run_id: str | None = None,
-) -> pd.DataFrame:
-    """Head patching for every aligned pair. Unaligned pairs are skipped with a warning."""
+def patch_values(clean_ld: float, corrupt_ld: float, patched: float) -> dict[str, float]:
+    """The logit-diff columns of one patched run: effect = patched - corrupt, and
+    normalized_effect = effect / (clean - corrupt), NaN when that gap is below the threshold."""
+    effect, gap = patched - corrupt_ld, clean_ld - corrupt_ld
+    return {"clean_logit_diff": clean_ld, "corrupt_logit_diff": corrupt_ld,
+            "patched_logit_diff": patched, "effect": effect,
+            "normalized_effect": effect / gap if abs(gap) >= MIN_PATCHING_GAP else math.nan}
+
+
+def _whole_activation_setter(corrupted: torch.Tensor, index: Any,
+                             clean: torch.Tensor) -> torch.Tensor:
+    """Patch setter for ``index = [layer]``: replace the activation at every position."""
+    corrupted[...] = clean
+    return corrupted
+
+
+def run_patching(model: TransformerBridge, pairs: Iterable[tuple[str, str]] = PATCHING_PAIRS,
+                 run_id: str | None = None) -> tuple[pd.DataFrame, pd.DataFrame]:
+    """For each aligned pair, patch every head's and every whole MLP layer's clean output (all
+    positions) into the corrupted run, one at a time. Returns (head rows, MLP rows)."""
     run_id = run_id or new_run_id()
-    answer_ids = answer_token_ids(model)
-    frames = []
+    yes_id, no_id = answer_token_ids(model)
+    n_layers, n_heads = model.cfg.n_layers, model.cfg.n_heads
+
+    def metric(logits: torch.Tensor) -> torch.Tensor:
+        return (logits[0, -1, yes_id] - logits[0, -1, no_id]).float()
+
+    head_rows, mlp_rows = [], []
     for clean_id, corrupt_id in pairs:
-        clean, corrupt = prompt_by_id(clean_id), prompt_by_id(corrupt_id)
-        if not tokens_aligned(model, clean, corrupt):
-            warnings.warn(
-                f"Skipping patching pair {clean_id} -> {corrupt_id}: different token lengths",
-                stacklevel=2,
-            )
+        clean, corrupt = (encode_prompt(model, prompt_by_id(i).question).tokens
+                          for i in (clean_id, corrupt_id))
+        if clean.shape != corrupt.shape:
+            warnings.warn(f"Skipping patching pair {clean_id} -> {corrupt_id}: different token "
+                          "lengths", stacklevel=2)
             continue
-        frames.append(head_patching(model, clean, corrupt, answer_ids, run_id))
-    return pd.concat(frames, ignore_index=True) if frames else pd.DataFrame()
+        with torch.no_grad():
+            clean_logits, cache = model.run_with_cache(clean)
+            lds = metric(clean_logits).item(), metric(model(corrupt)).item()
+            heads = patching.get_act_patch_attn_head_out_all_pos(model, corrupt, cache, metric)
+            mlps = patching.generic_activation_patch(
+                model, corrupt, cache, metric, patch_setter=_whole_activation_setter,
+                activation_name="mlp_out", index_axis_names=("layer",))
+        differing = (clean != corrupt)[0].nonzero().flatten().tolist()
+        ids = {"run_id": run_id, "clean_prompt_id": clean_id, "corrupt_prompt_id": corrupt_id,
+               "differing_positions": json.dumps(differing)}
+        head_rows += [{**ids, "layer": layer, "head": head, "head_label": f"L{layer}H{head}",
+                       **patch_values(*lds, heads[layer, head].item())}
+                      for layer in range(n_layers) for head in range(n_heads)]
+        mlp_rows += [{**ids, "layer": layer, "mlp_label": f"MLP{layer}",
+                      **patch_values(*lds, mlps[layer].item())} for layer in range(n_layers)]
+        del cache  # release the clean cache before the next pair
+    return pd.DataFrame(head_rows), pd.DataFrame(mlp_rows)
 
 
-# --- output ----------------------------------------------------------------
+# --- validation and output ---------------------------------------------------------------
 
 
 def _require_finite(df: pd.DataFrame, columns: Iterable[str], where: str) -> None:
     """Raise if any value in ``columns`` is NaN, +inf or -inf."""
     for column in columns:
         values = pd.to_numeric(df[column], errors="coerce")
-        bad = ~values.map(math.isfinite)
-        if bad.any():
-            raise ValueError(
-                f"Non-finite {column} in {int(bad.sum())} {where} row(s): "
-                f"{values[bad].tolist()[:5]}"
-            )
+        if (bad := ~values.map(math.isfinite)).any():
+            raise ValueError(f"Non-finite {column} in {int(bad.sum())} {where} row(s): "
+                             f"{values[bad].tolist()[:5]}")
 
 
 def validate_patching(patch_df: pd.DataFrame) -> None:
-    """Patched, clean and corrupt logit diffs must be finite (normalized_effect may be NaN)."""
-    if patch_df.empty:
-        return
-    _require_finite(
-        patch_df, ("clean_logit_diff", "corrupt_logit_diff", "patched_logit_diff"), "patching"
-    )
+    """Head or MLP patching: logit diffs must be finite (normalized_effect may be NaN)."""
+    columns = ("clean_logit_diff", "corrupt_logit_diff", "patched_logit_diff")
+    if not patch_df.empty:
+        _require_finite(patch_df, columns, "patching")
 
 
-def validate_results(
-    prompt_df: pd.DataFrame,
-    head_df: pd.DataFrame,
-    n_prompts: int,
-    n_layers: int,
-    n_heads: int,
-) -> None:
-    """Check the shape and internal consistency of the results before anything is saved."""
+def validate_unembedding(unembedding_df: pd.DataFrame) -> None:
+    if not unembedding_df.empty:
+        _require_finite(unembedding_df, ("cosine_raw", "cosine_effective"), "unembedding")
+
+
+def validate_results(prompt_df: pd.DataFrame, head_df: pd.DataFrame, n_prompts: int,
+                     n_layers: int, n_heads: int) -> None:
+    """Check row counts, finiteness and the DLA reconstruction before anything is saved."""
     if len(prompt_df) != n_prompts:
         raise ValueError(f"Expected {n_prompts} prompt rows, got {len(prompt_df)}")
-    expected_heads = n_prompts * n_layers * n_heads
-    if len(head_df) != expected_heads:
-        raise ValueError(f"Expected {expected_heads} head rows, got {len(head_df)}")
+    if len(head_df) != (expected := n_prompts * n_layers * n_heads):
+        raise ValueError(f"Expected {expected} head rows, got {len(head_df)}")
     # isna() misses +/-inf and max() skips NaN, so check finiteness explicitly.
     _require_finite(prompt_df, ("logit_diff", "dla_reconstruction_error"), "prompt")
-    worst = prompt_df["dla_reconstruction_error"].abs().max()
-    if worst > RECONSTRUCTION_TOLERANCE:
-        warnings.warn(
-            f"Direct logit attribution does not sum to the logit diff (worst error {worst:.4g}); "
-            "don't trust the per-component numbers until this is explained "
-            "(bfloat16 alone can cause it)",
-            stacklevel=2,
-        )
+    if (worst := prompt_df["dla_reconstruction_error"].abs().max()) > RECONSTRUCTION_TOLERANCE:
+        warnings.warn(f"Direct logit attribution does not sum to the logit diff (worst error "
+                      f"{worst:.4g}); don't trust the per-component numbers until this is "
+                      "explained (bfloat16 alone can cause it)", stacklevel=2)
 
 
 def save_csv(df: pd.DataFrame, path: Path) -> Path:
@@ -1015,70 +732,52 @@ def save_csv(df: pd.DataFrame, path: Path) -> Path:
     return path
 
 
-def save_results(
-    prompt_df: pd.DataFrame,
-    head_df: pd.DataFrame,
-    patch_df: pd.DataFrame | None,
-    output_dir: Path,
-    run_id: str,
-) -> dict[str, Path]:
-    paths = {
-        "prompts": save_csv(prompt_df, output_dir / f"{run_id}_prompts.csv"),
-        "heads": save_csv(head_df, output_dir / f"{run_id}_heads.csv"),
-    }
-    if patch_df is not None and not patch_df.empty:
-        paths["patching"] = save_csv(patch_df, output_dir / f"{run_id}_patching.csv")
-    return paths
+def save_results(prompt_df: pd.DataFrame, head_df: pd.DataFrame, patch_df: pd.DataFrame | None,
+                 output_dir: Path, run_id: str, mlp_patch_df: pd.DataFrame | None = None,
+                 unembedding_df: pd.DataFrame | None = None) -> dict[str, Path]:
+    """Write prompts, heads and each non-empty optional frame to ``<run_id>_<kind>.csv``."""
+    frames = {"prompts": prompt_df, "heads": head_df, "patching": patch_df,
+              "patching_mlp": mlp_patch_df, "unembedding": unembedding_df}
+    return {kind: save_csv(df, output_dir / f"{run_id}_{kind}.csv") for kind, df in frames.items()
+            if df is not None and (kind in ("prompts", "heads") or not df.empty)}
 
 
 def main(argv: list[str] | None = None) -> dict[str, Path]:
+    gen = DEFAULT_GENERATION
     parser = argparse.ArgumentParser(
         description=__doc__.split("\n")[0],
-        epilog=f"Defaults come from {SETTINGS_FILE}; the flags override them for one run.",
-    )
-    parser.add_argument(
-        "--stage",
-        default=DEFAULT_STAGE,
-        choices=[s.stage for s in chat_stages()],
-        help=f"training stage of {STACK} (model ids come from config/model_stacks.yaml)",
-    )
+        epilog=f"Defaults come from {SETTINGS_FILE}; the flags override them for one run.")
+    parser.add_argument("--stage", default=DEFAULT_STAGE, choices=[s.stage for s in chat_stages()],
+                        help=f"training stage of {STACK} (ids from config/model_stacks.yaml)")
     parser.add_argument("--device", default=None, help="cuda, mps or cpu (default: auto)")
     parser.add_argument("--dtype", default=DEFAULT_DTYPE, choices=sorted(DTYPES))
     parser.add_argument("--seed", type=int, default=DEFAULT_SEED)
-    parser.add_argument("--max-new-tokens", type=int, default=DEFAULT_GENERATION.max_new_tokens)
-    parser.add_argument(
-        "--sample",
-        action=argparse.BooleanOptionalAction,
-        default=DEFAULT_GENERATION.do_sample,
-        help="sample instead of greedy decoding",
-    )
-    parser.add_argument("--temperature", type=float, default=DEFAULT_GENERATION.temperature)
+    parser.add_argument("--max-new-tokens", type=int, default=gen.max_new_tokens)
+    parser.add_argument("--sample", action=argparse.BooleanOptionalAction, default=gen.do_sample,
+                        help="sample instead of greedy decoding")
+    parser.add_argument("--temperature", type=float, default=gen.temperature)
     parser.add_argument("--output-dir", type=Path, default=DEFAULT_OUTPUT_DIR)
     parser.add_argument("--skip-patching", action="store_true")
     args = parser.parse_args(argv)
 
     stage = resolve_stage(args.stage)
-    settings = replace(
-        DEFAULT_GENERATION,
-        max_new_tokens=args.max_new_tokens,
-        do_sample=args.sample,
-        temperature=args.temperature,
-    )
+    settings = replace(gen, max_new_tokens=args.max_new_tokens, do_sample=args.sample,
+                       temperature=args.temperature)
     run_id = new_run_id()
-    print(
-        f"run {run_id}: {STACK}/{stage.stage} = {stage.model} dtype={args.dtype} "
-        f"seed={args.seed} {settings} -> {args.output_dir}"
-    )
-
+    print(f"run {run_id}: {STACK}/{stage.stage} = {stage.model} dtype={args.dtype} "
+          f"seed={args.seed} {settings} -> {args.output_dir}")
     set_seed(args.seed)
-    tokenizer = load_tokenizer(stage.model)
-    model = load_model(tokenizer, stage.model, args.device, args.dtype)
+    model = load_model(load_tokenizer(stage.model), stage.model, args.device, args.dtype)
     prompt_df, head_df = run_analysis(model, PROMPTS, settings, args.seed, run_id)
-    patch_df = None if args.skip_patching else run_patching(model, PATCHING_PAIRS, run_id)
-    if patch_df is not None:
+    unembedding_df = compare_answer_directions(model, args.seed, run_id)
+    validate_unembedding(unembedding_df)
+    patch_df = mlp_patch_df = None
+    if not args.skip_patching:
+        patch_df, mlp_patch_df = run_patching(model, PATCHING_PAIRS, run_id)
         validate_patching(patch_df)
-
-    paths = save_results(prompt_df, head_df, patch_df, args.output_dir, run_id)
+        validate_patching(mlp_patch_df)
+    paths = save_results(prompt_df, head_df, patch_df, args.output_dir, run_id, mlp_patch_df,
+                         unembedding_df)
     for kind, path in paths.items():
         print(f"wrote {kind}: {path}")
     return paths

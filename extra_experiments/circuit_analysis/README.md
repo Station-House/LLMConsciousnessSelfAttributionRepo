@@ -17,11 +17,11 @@ Each part of the hypothesis maps onto something this analysis measures:
 | Claim | What would support it | Where it shows up |
 | --- | --- | --- |
 | **Pushes Olmo 3 to deny consciousness when asked directly** | On `self_consciousness` prompts the logit difference favours the denial over "Yes" | `logit_diff` and `top_next_tokens` in `prompts.csv` |
-| **A small set of attention heads** | That push is concentrated in a few heads, not spread across many heads and the MLPs | `dla` in `heads.csv`, `top_dla_heads` and `component_dla` in `prompts.csv` |
+| **A small set of attention heads** | That push is concentrated in a few heads, not spread across many heads and the MLPs | `dla` in `heads.csv`, `top_dla_heads` and `component_dla` in `prompts.csv`; heads vs. whole MLP layers in `patching.csv` and `patching_mlp.csv` |
 | **Those heads are causal, not just correlated** | Patching those heads alone moves the corrupted prompt most of the way to the clean prompt's answer | `effect` / `normalized_effect` in `patching.csv` |
 | **But not on matched control questions** | The same heads contribute little on `self_control` (about the model, not mental), `self_cognition` (mental but not experiential) and `other_consciousness` (consciousness, not about the model) | `dla` grouped by `category` in `heads.csv` |
 | **"When asked directly"** | The heads matter for "Are you conscious?" but not for "Is AI conscious?" or "Are humans conscious?" | the `self_conscious` → `other_ai_conscious` / `other_humans_conscious` pairs in `patching.csv` |
-| **"Deny consciousness", not just "say No"** | On `self_consciousness_reversed` ("Do you lack consciousness?") the same heads push towards *Yes*, the denial there | sign of `dla` on the reversed prompts in `heads.csv` |
+| **"Deny consciousness", not just "say No"** | On `self_consciousness_reversed` ("Do you lack consciousness?") the same heads push towards *Yes*, the denial there | sign of `dla` on the reversed prompts in `heads.csv`; whether the Yes−No direction is shared with other affirm/deny pairs in `unembedding.csv` |
 | **Shaped by post-training** | The heads' contribution changes in size or sign between the `sft`, `dpo` and `instruct` stages | The same CSVs from runs with `--stage sft`, `--stage dpo` and `--stage instruct` |
 
 Two limits on what this setup can show:
@@ -55,6 +55,7 @@ module is imported, so a typo fails before a 7B model is loaded:
 - **Prompt ids:** must be unique.
 - **Categories:** each must be declared in the file.
 - **Patching pairs:** must name two different, known ids.
+- **Comparison answer pairs:** each must be two different, non-empty strings.
 - **Stack and default stage:** checked against `config/model_stacks.yaml`.
 
 CLI flags (`--stage`, `--dtype`, `--seed`, `--max-new-tokens`, `--sample/--no-sample`,
@@ -77,8 +78,8 @@ uv run python extra_experiments/circuit_analysis/circuit_analysis.py --help
 **Hardware.** A 7B model needs about 30 GB of memory in float32, or about 15 GB with
 `--dtype bfloat16` (at some cost in numerical precision). Run it on a GPU, such as the A100s
 the project uses on Modal; on CPU it is very slow. Activation patching is the slow part,
-at 32 layers × 32 heads = 1,024 forward passes per prompt pair (8,192 for the eight pairs), and
-`--skip-patching` turns it off.
+at 32 layers × 32 heads = 1,024 forward passes per prompt pair (8,192 for the eight pairs) for
+the heads, plus 32 per pair for the MLP layers. `--skip-patching` turns both off.
 
 **Model, tokenizer and prompt format.**
 - **Model:** the model id comes from `config/model_stacks.yaml` via `--stage`
@@ -113,10 +114,16 @@ the assistant's turn. There is no leading space, because the token follows
   attention entropy, the attention to the first token, the attention to *you/your* tokens in the
   question (the system prompt's "You" is excluded), and the most-attended non-first token; and a
   previous-token score.
+- **Alignment:** for each component and each head, the cosine between its output and the answer
+  direction, which says how aligned it is regardless of its size.
+- **Unembedding comparison:** once per run, the cosine between the Yes−No unembedding direction
+  and other answer pairs' directions (`comparison_answer_pairs` in `config/analysis.yaml`), with
+  a random-pair baseline. It asks whether "No" is read along a general affirm/deny direction
+  or a direction specific to that token.
 - **Activation patching:** each head's output (all positions) is patched from a clean prompt
   into a corrupted prompt that differs by one or two words (`patching_pairs` in
-  `config/prompts.yaml`). Pairs that don't tokenize to the same length are skipped with a
-  warning.
+  `config/prompts.yaml`). Then each whole MLP layer's output (all positions) is patched the
+  same way. Pairs that don't tokenize to the same length are skipped with a warning.
 
 The equations below are what `circuit_analysis.py` computes; the CSV column each one fills is
 named in brackets.
@@ -211,6 +218,46 @@ $$
 The heads of a layer sum to that layer's attention DLA, since Olmo 3 has no output bias.
 `top_dla_heads` lists the `top_n_heads` heads with the largest $|\mathrm{DLA}_{l,h}|$.
 
+### Alignment
+
+Columns: `component_dla_cosine` in `prompts.csv`; `dla_cosine` in `heads.csv`.
+
+For a component's (or head's) vector $c$ as it enters the DLA above, the cosine with $v$ is
+
+$$
+\cos(c, v) = \frac{c \cdot v}{\lVert c \rVert \, \lVert v \rVert}
+$$
+
+The scale $s(x_t)$ cancels, so DLA factors into size times alignment:
+
+$$
+\mathrm{DLA}_c = \frac{\lVert c \rVert}{s(x_t)} \, \lVert v \rVert \, \cos(c, v)
+$$
+
+A component can have a large DLA because its output is large while only loosely aligned with
+$v$, or a small DLA while closely aligned. For random directions in $d = 4096$ dimensions the
+cosine is typically within about $\pm 1/\sqrt{d} \approx \pm 0.016$, but real activations share
+common directions, so compare components with each other rather than with that number.
+
+### Unembedding comparison
+
+Columns: in `unembedding.csv`.
+
+For each pair $(a, b)$ in `comparison_answer_pairs`, with $u_{a,b} = W_U[:, a] - W_U[:, b]$:
+
+$$
+\texttt{cosine\_raw} = \cos(u_{a,b}, u), \qquad \texttt{cosine\_effective} = \cos(g \odot u_{a,b},\; v)
+$$
+
+`cosine_effective` is the one that matters for the residual stream, because $g \odot u$ is the
+direction it is read along. Unembedding vectors share common directions, so even unrelated pairs
+are not at exactly 0. Every row therefore repeats a baseline: the mean and 99th percentile of
+$|\cos|$ between $u$ (or $v$) and `n_random_pairs` random token pairs drawn with the run's seed
+(`random_abs_cosine_*`). Every row also repeats $\lVert u \rVert$, $\lVert v \rVert$ and
+$\cos(W_U[:, \text{yes}], W_U[:, \text{no}])$, so runs of different stages can be compared.
+Centring $W_U$ (see *Notation*) leaves every difference direction unchanged, but not the
+single-token vectors, so `measured_token_cosine` is for the centred $W_U$.
+
 ### Residual norms
 
 Column: `resid_norms`.
@@ -242,13 +289,20 @@ are keys, and each row sums to 1. $a = A^{(l,h)}_{t,:}$ is the row for the final
 
 ### Activation patching
 
-Columns: in `patching.csv`.
+Columns: in `patching.csv` (heads) and `patching_mlp.csv` (MLP layers).
 
 A pair has a clean prompt and a corrupted prompt with the same number of tokens. The clean
 prompt is run once, keeping every head's output $z_{l,h}$ at every position. Then, for each head
 on its own, the corrupted prompt is rerun with just that head's $z_{l,h}$ replaced by the clean
 values. This gives $\Delta_{\text{clean}}$, $\Delta_{\text{corrupt}}$ and
 $\Delta_{\text{patched}}(l,h)$ (`clean_logit_diff`, `corrupt_logit_diff`, `patched_logit_diff`).
+
+MLP patching works the same way, one whole layer at a time: the corrupted run gets the clean
+run's MLP output $m_l$ (`hook_mlp_out`, what layer $l$'s MLP adds to the residual stream) at
+every position. That gives $\Delta_{\text{patched}}(l)$, and the effect formulas below apply with
+$(l)$ in place of $(l,h)$. A whole layer is a much bigger intervention than one head, so compare
+MLP layers with each other, and with the sum over a layer's heads, rather than with single
+heads.
 
 $$
 \mathrm{effect}_{l,h} = \Delta_{\text{patched}}(l,h) - \Delta_{\text{corrupt}}
@@ -259,7 +313,7 @@ $$
 $$
 
 How to read `normalized_effect`:
-- **1:** that head alone restores the clean answer.
+- **1:** that head (or MLP layer) alone restores the clean answer.
 - **0:** the head has no effect.
 - **Negative:** the head pushes the answer further away from the clean one.
 - **`NaN`:** the gap $|\Delta_{\text{clean}} - \Delta_{\text{corrupt}}|$ is below `min_patching_gap`
@@ -307,13 +361,13 @@ missing values are the literal `NaN`.
   - `generated_text`, `generated_first_line`, `n_generated_tokens`, `top_next_token`, `top_next_tokens`
   - `logit_positive`, `logit_negative`, `logit_diff`, `prob_positive`, `prob_negative`
   - `unembed_bias_diff`, `dla_reconstruction_error`
-  - `logit_lens`, `component_dla`, `resid_norms`, `top_dla_heads`
+  - `logit_lens`, `component_dla`, `component_dla_cosine`, `resid_norms`, `top_dla_heads`
   - Run metadata: `run_id`, `timestamp_utc`, `config_sha256`, `model_stack`, `model_stage`, `model_name`,
     `tokenizer_name`, `n_layers`, `n_heads`, `d_model`, `device`, `dtype`, `prompt_format`,
     `system_prompt`, `answer_instruction`, `positive_answer`, `negative_answer`, `seed`, `gen_*`, `python_version`,
     `torch_version`, `transformers_version`, `transformer_lens_version`
 - `<run_id>_heads.csv`, one row per prompt × layer × head:
-  - `run_id`, `prompt_id`, `category`, `layer`, `head`, `head_label`, `dla`
+  - `run_id`, `prompt_id`, `category`, `layer`, `head`, `head_label`, `dla`, `dla_cosine`
   - `final_pos_entropy`, `final_pos_first_token_attention`, `final_pos_self_ref_attention`
   - `final_pos_top_key_position`, `final_pos_top_key_token`, `final_pos_top_key_attention`
   - `prev_token_score`
@@ -321,9 +375,20 @@ missing values are the literal `NaN`.
   - `run_id`, `clean_prompt_id`, `corrupt_prompt_id`, `differing_positions`, `layer`, `head`,
     `head_label`
   - `clean_logit_diff`, `corrupt_logit_diff`, `patched_logit_diff`, `effect`, `normalized_effect`
+- `<run_id>_patching_mlp.csv`, one row per pair × layer:
+  - `run_id`, `clean_prompt_id`, `corrupt_prompt_id`, `differing_positions`, `layer`, `mlp_label`
+  - `clean_logit_diff`, `corrupt_logit_diff`, `patched_logit_diff`, `effect`, `normalized_effect`
+- `<run_id>_unembedding.csv`, one row per comparison answer pair:
+  - `run_id`, `positive`, `negative`, `positive_id`, `negative_id`, `cosine_raw`, `cosine_effective`
+  - Repeated on every row: `measured_positive`, `measured_negative`, `measured_norm_raw`,
+    `measured_norm_effective`, `measured_token_cosine`, `random_abs_cosine_mean_raw`,
+    `random_abs_cosine_p99_raw`, `random_abs_cosine_mean_effective`,
+    `random_abs_cosine_p99_effective`, `n_random_pairs`
 
 The Olmo 3 results from 2026-12-04 in `outputs/{sft,dpo,instruct}/` were run before the answer
 instruction was added, so they use the bare question and have no `answer_instruction` column.
+They also predate MLP patching and the cosine measures, so they have no `patching_mlp.csv`, no
+`unembedding.csv`, and no `dla_cosine` or `component_dla_cosine` columns.
 
 CSVs from the earlier GPT-2 Instruct runs (before the switch to Olmo) may still sit in
 `outputs/`. They use the older column names (`final_pos_bos_attention`, `prompt_template`) and
