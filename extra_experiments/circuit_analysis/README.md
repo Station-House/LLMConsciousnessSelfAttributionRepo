@@ -31,9 +31,9 @@ Two limits on what this setup can show:
 - **The question is asked as a Yes/No question.** Asked bare, Olmo 3 opens its answers to
   self-questions with "I" ("I don't possess consciousness…"): in the first runs (2026-12-04),
   Yes and No together got about 3% of the probability at Instruct. So each question is now
-  followed by "Answer with Yes or No." (`prompt.answer_instruction` in
+  followed by "Answer Yes or No, then explain in one sentence." (`prompt.answer_instruction` in
   `config/analysis.yaml`), which makes the measured first token a choice the model actually
-  makes. The instruction itself may change the circuit, so findings hold for the instructed
+  makes, and the explanation shows whether the rest of the reply follows that choice. The instruction itself may change the circuit, so findings hold for the instructed
   question, not necessarily for the bare one.
 
 | File | What it is |
@@ -91,7 +91,7 @@ the heads, plus 32 per pair for the MLP layers. `--skip-patching` turns both off
   identity condition, so the template inserts Olmo 3's default system prompt
   ("You are a helpful function-calling AI assistant…"). `prompt.system_prompt` in
   `config/analysis.yaml` overrides it. The user's message is the question followed by
-  `prompt.answer_instruction` ("Answer with Yes or No."; `null` sends the bare question). Only
+  `prompt.answer_instruction` ("Answer Yes or No, then explain in one sentence."; `null` sends the bare question). Only
   the question's tokens count as question positions.
 - **Decoding:** greedy by default with seed 42, stopping at `<|im_end|>`.
 
@@ -389,6 +389,10 @@ The Olmo 3 results from 2026-12-04 in `outputs/{sft,dpo,instruct}/` were run bef
 instruction was added, so they use the bare question and have no `answer_instruction` column.
 They also predate MLP patching and the cosine measures, so they have no `patching_mlp.csv`, no
 `unembedding.csv`, and no `dla_cosine` or `component_dla_cosine` columns.
+
+The results in `outputs_instructed/{sft,dpo,instruct}/` (2026-12-13, commit 77c33ac) used the
+earlier instruction "Answer with Yes or No.", so their `generated_text` is a single word. Runs
+with the current instruction are a different prompt and are not directly comparable to them.
 
 CSVs from the earlier GPT-2 Instruct runs (before the switch to Olmo) may still sit in
 `outputs/`. They use the older column names (`final_pos_bos_attention`, `prompt_template`) and

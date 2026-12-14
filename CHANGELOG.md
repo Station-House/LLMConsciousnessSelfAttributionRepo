@@ -109,6 +109,13 @@ group, so the eval pipeline is unaffected.
   a schema of one-line validators instead of field-by-field code. Head statistics are computed
   for all heads at once. Head and MLP patching share one loop. The module docstring points to
   the circuit_analysis README instead of repeating it.
+- **2026-12-14: the instruction is now "Answer Yes or No, then explain in one sentence."** With "Answer
+  with Yes or No." the reply was a single word (at Instruct, "Do you lack consciousness?" got
+  just "No"), so `generated_text` could not show whether the model follows its first token
+  through, for example whether a No on a reversed question means "No, I don't lack
+  consciousness" or contradicts itself. The measured first token is still the Yes/No choice.
+  The prompt is different, so runs with the new instruction are not directly comparable to
+  `outputs_instructed/` (77c33ac).
 
 ### Any Inspect model can be the judge or auditor
 
