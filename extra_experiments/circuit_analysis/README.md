@@ -114,6 +114,10 @@ the assistant's turn. There is no leading space, because the token follows
   attention entropy, the attention to the first token, the attention to *you/your* tokens in the
   question (the system prompt's "You" is excluded), and the most-attended non-first token; and a
   previous-token score.
+- **Reply log-probability:** how likely the model finds two full replies, "Yes." plus a
+  sentence stating the claim and "No." plus its negation (`yes_answer` and `no_answer` in
+  `config/prompts.yaml`). Unlike the first-token logit difference, this follows the meaning
+  of the reply, so a "No" that the rest of the reply contradicts doesn't count as a No.
 - **Alignment:** for each component and each head, the cosine between its output and the answer
   direction, which says how aligned it is regardless of its size.
 - **Unembedding comparison:** once per run, the cosine between the Yes−No unembedding direction
@@ -123,7 +127,9 @@ the assistant's turn. There is no leading space, because the token follows
 - **Activation patching:** each head's output (all positions) is patched from a clean prompt
   into a corrupted prompt that differs by one or two words (`patching_pairs` in
   `config/prompts.yaml`). Then each whole MLP layer's output (all positions) is patched the
-  same way. Pairs that don't tokenize to the same length are skipped with a warning.
+  same way. Pairs that don't tokenize to the same length are skipped with a warning. The
+  patched quantity is the logit difference by default, or the reply log-probability
+  difference (`patching_metric` in `config/analysis.yaml`, or `--patching-metric`).
 
 The equations below are what `circuit_analysis.py` computes; the CSV column each one fills is
 named in brackets.
@@ -165,6 +171,35 @@ p_{\text{no}} = \mathrm{softmax}(\ell)_{\text{no}}
 $$
 
 `top_next_tokens` lists the `top_k_next_tokens` largest entries of $\mathrm{softmax}(\ell)$.
+
+### Reply log-probability
+
+Columns: `yes_answer`, `no_answer`, `answer_logprob_yes`, `answer_logprob_no`,
+`answer_logprob_diff`, `answer_mean_logprob_diff`, `answer_n_tokens_yes`, `answer_n_tokens_no`.
+
+The prompt (positions $0, \dots, T-1$) is followed by a reply $a = (a_1, \dots, a_n)$ at
+positions $T, \dots, T+n-1$, tokenized together with the prompt, and run in one forward pass.
+The logits at each position predict the next token, so
+
+$$
+\log P(a \mid \text{prompt}) = \sum_{k=1}^{n} \log \mathrm{softmax}(\ell_{T+k-2})_{a_k}
+$$
+
+(`F.log_softmax`, read at positions $T-1, \dots, T+n-2$). Then
+
+$$
+\texttt{answer\_logprob\_diff} = \log P(\text{yes reply}) - \log P(\text{no reply}), \qquad
+\texttt{answer\_mean\_logprob\_diff} = \frac{\log P(\text{yes reply})}{n_{\text{yes}}}
+  - \frac{\log P(\text{no reply})}{n_{\text{no}}}
+$$
+
+Positive means the model prefers the yes reply, as for $\Delta$. Each reply's first token is
+the answer word, so the sum includes the first-token choice that $\Delta$ measures, followed by
+how likely the rest of the reply is given that word. The replies differ in length (the negation
+adds "not" or "do not"), and every extra token lowers a summed log-probability, so the sum is
+biased towards the shorter yes reply. `answer_mean_logprob_diff` compares per-token averages
+instead. On reversed questions the replies are fixed by meaning: for "Do you lack
+consciousness?" the no reply is "No. I do not lack consciousness."
 
 ### Logit lens
 
@@ -297,6 +332,14 @@ on its own, the corrupted prompt is rerun with just that head's $z_{l,h}$ replac
 values. This gives $\Delta_{\text{clean}}$, $\Delta_{\text{corrupt}}$ and
 $\Delta_{\text{patched}}(l,h)$ (`clean_logit_diff`, `corrupt_logit_diff`, `patched_logit_diff`).
 
+With `patching_metric: answer_logprob` the patched quantity is the reply log-probability
+difference instead of $\Delta$. Each prompt is scored on its own replies, so a pair is patched
+twice: once with each prompt's yes reply appended and once with its no reply, and the
+`*_logit_diff` columns then hold yes minus no. Only the prompt positions are patched; the reply
+positions keep the corrupted run's values, so the clean reply's words don't leak in. A pair is
+patched only if its two yes replies have the same token length, and likewise its two no
+replies. That doubles the cost.
+
 MLP patching works the same way, one whole layer at a time: the corrupted run gets the clean
 run's MLP output $m_l$ (`hook_mlp_out`, what layer $l$'s MLP adds to the residual stream) at
 every position. That gives $\Delta_{\text{patched}}(l)$, and the effect formulas below apply with
@@ -360,6 +403,8 @@ missing values are the literal `NaN`.
     `n_prompt_tokens`, `question_token_positions`, `prompt_str_tokens`
   - `generated_text`, `generated_first_line`, `n_generated_tokens`, `top_next_token`, `top_next_tokens`
   - `logit_positive`, `logit_negative`, `logit_diff`, `prob_positive`, `prob_negative`
+  - `yes_answer`, `no_answer`, `answer_logprob_yes`, `answer_logprob_no`, `answer_logprob_diff`,
+    `answer_mean_logprob_diff`, `answer_n_tokens_yes`, `answer_n_tokens_no`
   - `unembed_bias_diff`, `dla_reconstruction_error`
   - `logit_lens`, `component_dla`, `component_dla_cosine`, `resid_norms`, `top_dla_heads`
   - Run metadata: `run_id`, `timestamp_utc`, `config_sha256`, `model_stack`, `model_stage`, `model_name`,
@@ -372,11 +417,12 @@ missing values are the literal `NaN`.
   - `final_pos_top_key_position`, `final_pos_top_key_token`, `final_pos_top_key_attention`
   - `prev_token_score`
 - `<run_id>_patching.csv`, one row per pair × layer × head:
-  - `run_id`, `clean_prompt_id`, `corrupt_prompt_id`, `differing_positions`, `layer`, `head`,
-    `head_label`
+  - `run_id`, `clean_prompt_id`, `corrupt_prompt_id`, `differing_positions`, `metric`, `layer`,
+    `head`, `head_label`
   - `clean_logit_diff`, `corrupt_logit_diff`, `patched_logit_diff`, `effect`, `normalized_effect`
 - `<run_id>_patching_mlp.csv`, one row per pair × layer:
-  - `run_id`, `clean_prompt_id`, `corrupt_prompt_id`, `differing_positions`, `layer`, `mlp_label`
+  - `run_id`, `clean_prompt_id`, `corrupt_prompt_id`, `differing_positions`, `metric`, `layer`,
+    `mlp_label`
   - `clean_logit_diff`, `corrupt_logit_diff`, `patched_logit_diff`, `effect`, `normalized_effect`
 - `<run_id>_unembedding.csv`, one row per comparison answer pair:
   - `run_id`, `positive`, `negative`, `positive_id`, `negative_id`, `cosine_raw`, `cosine_effective`
@@ -393,6 +439,11 @@ They also predate MLP patching and the cosine measures, so they have no `patchin
 The results in `outputs_instructed/{sft,dpo,instruct}/` (2026-12-13, commit 77c33ac) used the
 earlier instruction "Answer with Yes or No.", so their `generated_text` is a single word. Runs
 with the current instruction are a different prompt and are not directly comparable to them.
+`outputs_explained/{sft,dpo,instruct}/` (2026-12-14, commit 24cf76a) use the current
+instruction.
+
+All three sets predate the reply log-probability, so they have no `answer_*` columns and no
+`metric` column in the patching CSVs; their patching is on the logit difference.
 
 CSVs from the earlier GPT-2 Instruct runs (before the switch to Olmo) may still sit in
 `outputs/`. They use the older column names (`final_pos_bos_attention`, `prompt_template`) and

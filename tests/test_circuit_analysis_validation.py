@@ -1,4 +1,5 @@
-"""Regression tests for circuit_analysis result validation and patching arithmetic."""
+"""Regression tests for circuit_analysis config validation, result validation, patching
+and the reply log-probability measure."""
 
 import math
 import sys
@@ -63,11 +64,34 @@ def test_normalized_effect_is_nan_when_clean_and_corrupt_barely_differ():
     assert math.isnan(row["normalized_effect"])
 
 
-def test_whole_layer_patch_replaces_every_position():
+def test_prompt_setter_patches_only_the_prompt_positions():
     import torch
 
-    corrupted, clean = torch.zeros(1, 3, 4), torch.ones(1, 3, 4)
-    assert torch.equal(ca._whole_activation_setter(corrupted, [0], clean), clean)
+    corrupted, clean = torch.zeros(1, 5, 4), torch.ones(1, 5, 4)  # [batch, pos, d]
+    patched = ca._prompt_setter(3)(corrupted, [0], clean)
+    assert torch.equal(patched[:, :3], clean[:, :3])
+    assert torch.equal(patched[:, 3:], torch.zeros(1, 2, 4))  # the reply stays corrupt
+
+
+def test_prompt_setter_patches_only_the_given_head():
+    import torch
+
+    corrupted, clean = torch.zeros(1, 4, 3, 2), torch.ones(1, 4, 3, 2)  # [batch, pos, head, d]
+    patched = ca._prompt_setter(4)(corrupted, [7, 1], clean)  # layer 7, head 1
+    assert torch.equal(patched[:, :, 1], clean[:, :, 1])
+    assert patched[:, :, [0, 2]].abs().sum() == 0
+
+
+def test_answer_logprob_sums_each_reply_token_from_the_position_before_it():
+    import torch
+
+    torch.manual_seed(0)
+    logits = torch.randn(1, 6, 10)
+    tokens = torch.tensor([[1, 2, 3, 4, 5, 6]])
+    n_prompt = 3  # the reply is tokens 3..5, predicted at positions 2..4
+    log_probs = torch.log_softmax(logits[0], dim=-1)
+    expected = sum(log_probs[i - 1, tokens[0, i]] for i in range(n_prompt, 6))
+    assert torch.isclose(ca.answer_logprob(logits, tokens, n_prompt), expected)
 
 
 def _settings_with(tmp_path, pairs):
@@ -89,3 +113,33 @@ def test_comparison_answer_pairs_load_as_tuples(tmp_path):
 def test_bad_comparison_answer_pairs_are_rejected(tmp_path, pairs):
     with pytest.raises(ValueError, match="comparison_answer_pairs"):
         ca.load_settings(_settings_with(tmp_path, pairs))
+
+
+def test_patching_metric_must_be_known(tmp_path):
+    import yaml
+
+    data = yaml.safe_load(ca.SETTINGS_FILE.read_text(encoding="utf-8"))
+    data["analysis"]["patching_metric"] = "loss"
+    path = tmp_path / "analysis.yaml"
+    path.write_text(yaml.safe_dump(data), encoding="utf-8")
+    with pytest.raises(ValueError, match="patching_metric"):
+        ca.load_settings(path)
+
+
+@pytest.mark.parametrize("field, value", [("yes_answer", "No. I am conscious."),
+                                          ("no_answer", "Yes. I am not conscious.")])
+def test_replies_must_start_with_their_answer_word(tmp_path, field, value):
+    import yaml
+
+    data = yaml.safe_load(ca.PROMPTS_FILE.read_text(encoding="utf-8"))
+    data["prompts"][0][field] = value
+    path = tmp_path / "prompts.yaml"
+    path.write_text(yaml.safe_dump(data), encoding="utf-8")
+    with pytest.raises(ValueError, match="must start with"):
+        ca.load_prompt_bank(path)
+
+
+def test_every_prompt_has_both_replies():
+    for prompt in ca.PROMPTS:
+        assert prompt.yes_answer.startswith(ca.POSITIVE_ANSWER)
+        assert prompt.no_answer.startswith(ca.NEGATIVE_ANSWER)

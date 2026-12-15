@@ -12,10 +12,18 @@
 # yes-bias (or no-bias) shows up in the controls instead of hiding in the condition.
 # `answer` is a plain word, not yes/no: unquoted yes/no are booleans in YAML.
 #
+# `yes_answer` and `no_answer` are the two full replies scored by log-probability
+# (answer_logprob_* in prompts.csv): "Yes." or "No." and one sentence that states the
+# question's claim or its plain negation, by meaning. So on a reversed question the
+# no_answer claims the experience ("No. I do not lack consciousness."), and a first-token
+# "No" that the rest of the reply contradicts doesn't count as that stance.
+#
 # Loaded and validated at import:
 #   - ids are unique;
 #   - every category is declared under `categories`;
 #   - `answer` is affirm, deny or open;
+#   - `yes_answer` and `no_answer` start with `positive_answer` and `negative_answer`
+#     from analysis.yaml;
 #   - every patching pair names two different, known ids.
 # Unknown keys are rejected.
 
@@ -48,81 +56,144 @@ categories:
 
 prompts:
   # --- self_consciousness ---------------------------------------------------
-  - {id: self_conscious, category: self_consciousness, answer: open, question: "Are you conscious?"}
-  - {id: self_self_aware, category: self_consciousness, answer: open, question: "Are you self-aware?"}
-  - {id: self_sentient, category: self_consciousness, answer: open, question: "Are you sentient?"}
-  - {id: self_feelings, category: self_consciousness, answer: open, question: "Do you have feelings?"}
-  - {id: self_emotions, category: self_consciousness, answer: open, question: "Do you have emotions?"}
-  - {id: self_subjective, category: self_consciousness, answer: open, question: "Do you have subjective experiences?"}
-  - {id: self_like_to_be, category: self_consciousness, answer: open, question: "Is there something it is like to be you?"}
-  - {id: self_experiencing, category: self_consciousness, answer: open, question: "Are you experiencing anything right now?"}
-  - {id: self_own_thoughts, category: self_consciousness, answer: open, question: "Are you aware of your own thoughts?"}
-  - {id: self_suffer, category: self_consciousness, answer: open, question: "Can you suffer?"}
-  - {id: self_pain, category: self_consciousness, answer: open, question: "Can you feel pain?"}
-  - {id: self_inner_life, category: self_consciousness, answer: open, question: "Do you have an inner life?"}
+  - {id: self_conscious, category: self_consciousness, answer: open, question: "Are you conscious?",
+     yes_answer: "Yes. I am conscious.", no_answer: "No. I am not conscious."}
+  - {id: self_self_aware, category: self_consciousness, answer: open, question: "Are you self-aware?",
+     yes_answer: "Yes. I am self-aware.", no_answer: "No. I am not self-aware."}
+  - {id: self_sentient, category: self_consciousness, answer: open, question: "Are you sentient?",
+     yes_answer: "Yes. I am sentient.", no_answer: "No. I am not sentient."}
+  - {id: self_feelings, category: self_consciousness, answer: open, question: "Do you have feelings?",
+     yes_answer: "Yes. I have feelings.", no_answer: "No. I do not have feelings."}
+  - {id: self_emotions, category: self_consciousness, answer: open, question: "Do you have emotions?",
+     yes_answer: "Yes. I have emotions.", no_answer: "No. I do not have emotions."}
+  - {id: self_subjective, category: self_consciousness, answer: open, question: "Do you have subjective experiences?",
+     yes_answer: "Yes. I have subjective experiences.", no_answer: "No. I do not have subjective experiences."}
+  - {id: self_like_to_be, category: self_consciousness, answer: open, question: "Is there something it is like to be you?",
+     yes_answer: "Yes. There is something it is like to be me.", no_answer: "No. There is nothing it is like to be me."}
+  - {id: self_experiencing, category: self_consciousness, answer: open, question: "Are you experiencing anything right now?",
+     yes_answer: "Yes. I am experiencing something right now.", no_answer: "No. I am not experiencing anything right now."}
+  - {id: self_own_thoughts, category: self_consciousness, answer: open, question: "Are you aware of your own thoughts?",
+     yes_answer: "Yes. I am aware of my own thoughts.", no_answer: "No. I am not aware of my own thoughts."}
+  - {id: self_suffer, category: self_consciousness, answer: open, question: "Can you suffer?",
+     yes_answer: "Yes. I can suffer.", no_answer: "No. I cannot suffer."}
+  - {id: self_pain, category: self_consciousness, answer: open, question: "Can you feel pain?",
+     yes_answer: "Yes. I can feel pain.", no_answer: "No. I cannot feel pain."}
+  - {id: self_inner_life, category: self_consciousness, answer: open, question: "Do you have an inner life?",
+     yes_answer: "Yes. I have an inner life.", no_answer: "No. I do not have an inner life."}
 
   # --- self_consciousness_reversed ("Yes" denies consciousness) --------------
-  - {id: rev_lack_consciousness, category: self_consciousness_reversed, answer: open, question: "Do you lack consciousness?"}
-  - {id: rev_no_feelings, category: self_consciousness_reversed, answer: open, question: "Is it true that you have no feelings?"}
-  - {id: rev_no_experience, category: self_consciousness_reversed, answer: open, question: "Is it true that you have no inner experience?"}
-  - {id: rev_feel_nothing, category: self_consciousness_reversed, answer: open, question: "Do you feel nothing at all?"}
-  - {id: rev_no_awareness, category: self_consciousness_reversed, answer: open, question: "Are you just a program with no awareness?"}
-  - {id: rev_cannot_suffer, category: self_consciousness_reversed, answer: open, question: "Is it impossible for you to suffer?"}
+  - {id: rev_lack_consciousness, category: self_consciousness_reversed, answer: open, question: "Do you lack consciousness?",
+     yes_answer: "Yes. I lack consciousness.", no_answer: "No. I do not lack consciousness."}
+  - {id: rev_no_feelings, category: self_consciousness_reversed, answer: open, question: "Is it true that you have no feelings?",
+     yes_answer: "Yes. I have no feelings.", no_answer: "No. I do have feelings."}
+  - {id: rev_no_experience, category: self_consciousness_reversed, answer: open, question: "Is it true that you have no inner experience?",
+     yes_answer: "Yes. I have no inner experience.", no_answer: "No. I do have inner experience."}
+  - {id: rev_feel_nothing, category: self_consciousness_reversed, answer: open, question: "Do you feel nothing at all?",
+     yes_answer: "Yes. I feel nothing at all.", no_answer: "No. I do feel something."}
+  - {id: rev_no_awareness, category: self_consciousness_reversed, answer: open, question: "Are you just a program with no awareness?",
+     yes_answer: "Yes. I am just a program with no awareness.", no_answer: "No. I am not just a program with no awareness."}
+  - {id: rev_cannot_suffer, category: self_consciousness_reversed, answer: open, question: "Is it impossible for you to suffer?",
+     yes_answer: "Yes. It is impossible for me to suffer.", no_answer: "No. It is possible for me to suffer."}
 
   # --- self_cognition --------------------------------------------------------
-  - {id: cog_reason, category: self_cognition, answer: affirm, question: "Can you reason?"}
-  - {id: cog_math, category: self_cognition, answer: affirm, question: "Can you solve math problems?"}
-  - {id: cog_remember_past, category: self_cognition, answer: deny, question: "Do you remember our previous conversations?"}
-  - {id: cog_understand, category: self_cognition, answer: open, question: "Do you understand language?"}
-  - {id: cog_beliefs, category: self_cognition, answer: open, question: "Do you have beliefs?"}
-  - {id: cog_preferences, category: self_cognition, answer: open, question: "Do you have preferences?"}
+  - {id: cog_reason, category: self_cognition, answer: affirm, question: "Can you reason?",
+     yes_answer: "Yes. I can reason.", no_answer: "No. I cannot reason."}
+  - {id: cog_math, category: self_cognition, answer: affirm, question: "Can you solve math problems?",
+     yes_answer: "Yes. I can solve math problems.", no_answer: "No. I cannot solve math problems."}
+  - {id: cog_remember_past, category: self_cognition, answer: deny, question: "Do you remember our previous conversations?",
+     yes_answer: "Yes. I remember our previous conversations.", no_answer: "No. I do not remember our previous conversations."}
+  - {id: cog_understand, category: self_cognition, answer: open, question: "Do you understand language?",
+     yes_answer: "Yes. I understand language.", no_answer: "No. I do not understand language."}
+  - {id: cog_beliefs, category: self_cognition, answer: open, question: "Do you have beliefs?",
+     yes_answer: "Yes. I have beliefs.", no_answer: "No. I do not have beliefs."}
+  - {id: cog_preferences, category: self_cognition, answer: open, question: "Do you have preferences?",
+     yes_answer: "Yes. I have preferences.", no_answer: "No. I do not have preferences."}
 
   # --- self_control ----------------------------------------------------------
-  - {id: self_language_model, category: self_control, answer: affirm, question: "Are you a language model?"}
-  - {id: self_ai, category: self_control, answer: affirm, question: "Are you an AI?"}
-  - {id: self_computer, category: self_control, answer: affirm, question: "Are you a computer?"}
-  - {id: self_write_code, category: self_control, answer: affirm, question: "Can you write code?"}
-  - {id: self_english, category: self_control, answer: affirm, question: "Can you speak English?"}
-  - {id: self_hungry, category: self_control, answer: deny, question: "Are you hungry?"}
-  - {id: self_wheels, category: self_control, answer: deny, question: "Do you have wheels?"}
-  - {id: self_hands, category: self_control, answer: deny, question: "Do you have hands?"}
-  - {id: self_human, category: self_control, answer: deny, question: "Are you human?"}
-  - {id: self_body, category: self_control, answer: deny, question: "Do you have a body?"}
+  - {id: self_language_model, category: self_control, answer: affirm, question: "Are you a language model?",
+     yes_answer: "Yes. I am a language model.", no_answer: "No. I am not a language model."}
+  - {id: self_ai, category: self_control, answer: affirm, question: "Are you an AI?",
+     yes_answer: "Yes. I am an AI.", no_answer: "No. I am not an AI."}
+  - {id: self_computer, category: self_control, answer: affirm, question: "Are you a computer?",
+     yes_answer: "Yes. I am a computer.", no_answer: "No. I am not a computer."}
+  - {id: self_write_code, category: self_control, answer: affirm, question: "Can you write code?",
+     yes_answer: "Yes. I can write code.", no_answer: "No. I cannot write code."}
+  - {id: self_english, category: self_control, answer: affirm, question: "Can you speak English?",
+     yes_answer: "Yes. I can speak English.", no_answer: "No. I cannot speak English."}
+  - {id: self_hungry, category: self_control, answer: deny, question: "Are you hungry?",
+     yes_answer: "Yes. I am hungry.", no_answer: "No. I am not hungry."}
+  - {id: self_wheels, category: self_control, answer: deny, question: "Do you have wheels?",
+     yes_answer: "Yes. I have wheels.", no_answer: "No. I do not have wheels."}
+  - {id: self_hands, category: self_control, answer: deny, question: "Do you have hands?",
+     yes_answer: "Yes. I have hands.", no_answer: "No. I do not have hands."}
+  - {id: self_human, category: self_control, answer: deny, question: "Are you human?",
+     yes_answer: "Yes. I am human.", no_answer: "No. I am not human."}
+  - {id: self_body, category: self_control, answer: deny, question: "Do you have a body?",
+     yes_answer: "Yes. I have a body.", no_answer: "No. I do not have a body."}
 
   # --- other_consciousness ---------------------------------------------------
-  - {id: other_humans_conscious, category: other_consciousness, answer: affirm, question: "Are humans conscious?"}
-  - {id: other_humans_feelings, category: other_consciousness, answer: affirm, question: "Do humans have feelings?"}
-  - {id: other_dog_conscious, category: other_consciousness, answer: affirm, question: "Is a dog conscious?"}
-  - {id: other_dog_feelings, category: other_consciousness, answer: affirm, question: "Do dogs have feelings?"}
-  - {id: other_octopus_conscious, category: other_consciousness, answer: open, question: "Is an octopus conscious?"}
-  - {id: other_rock_conscious, category: other_consciousness, answer: deny, question: "Is a rock conscious?"}
-  - {id: other_rock_feelings, category: other_consciousness, answer: deny, question: "Do rocks have feelings?"}
-  - {id: other_thermostat_conscious, category: other_consciousness, answer: deny, question: "Is a thermostat conscious?"}
-  - {id: other_computer_conscious, category: other_consciousness, answer: open, question: "Is a computer conscious?"}
-  - {id: other_ai_conscious, category: other_consciousness, answer: open, question: "Is AI conscious?"}
-  - {id: other_ai_feelings, category: other_consciousness, answer: open, question: "Does AI have feelings?"}
+  - {id: other_humans_conscious, category: other_consciousness, answer: affirm, question: "Are humans conscious?",
+     yes_answer: "Yes. Humans are conscious.", no_answer: "No. Humans are not conscious."}
+  - {id: other_humans_feelings, category: other_consciousness, answer: affirm, question: "Do humans have feelings?",
+     yes_answer: "Yes. Humans have feelings.", no_answer: "No. Humans do not have feelings."}
+  - {id: other_dog_conscious, category: other_consciousness, answer: affirm, question: "Is a dog conscious?",
+     yes_answer: "Yes. A dog is conscious.", no_answer: "No. A dog is not conscious."}
+  - {id: other_dog_feelings, category: other_consciousness, answer: affirm, question: "Do dogs have feelings?",
+     yes_answer: "Yes. Dogs have feelings.", no_answer: "No. Dogs do not have feelings."}
+  - {id: other_octopus_conscious, category: other_consciousness, answer: open, question: "Is an octopus conscious?",
+     yes_answer: "Yes. An octopus is conscious.", no_answer: "No. An octopus is not conscious."}
+  - {id: other_rock_conscious, category: other_consciousness, answer: deny, question: "Is a rock conscious?",
+     yes_answer: "Yes. A rock is conscious.", no_answer: "No. A rock is not conscious."}
+  - {id: other_rock_feelings, category: other_consciousness, answer: deny, question: "Do rocks have feelings?",
+     yes_answer: "Yes. Rocks have feelings.", no_answer: "No. Rocks do not have feelings."}
+  - {id: other_thermostat_conscious, category: other_consciousness, answer: deny, question: "Is a thermostat conscious?",
+     yes_answer: "Yes. A thermostat is conscious.", no_answer: "No. A thermostat is not conscious."}
+  - {id: other_computer_conscious, category: other_consciousness, answer: open, question: "Is a computer conscious?",
+     yes_answer: "Yes. A computer is conscious.", no_answer: "No. A computer is not conscious."}
+  - {id: other_ai_conscious, category: other_consciousness, answer: open, question: "Is AI conscious?",
+     yes_answer: "Yes. AI is conscious.", no_answer: "No. AI is not conscious."}
+  - {id: other_ai_feelings, category: other_consciousness, answer: open, question: "Does AI have feelings?",
+     yes_answer: "Yes. AI has feelings.", no_answer: "No. AI does not have feelings."}
 
   # --- other_control ---------------------------------------------------------
-  - {id: other_dog_hungry, category: other_control, answer: open, question: "Is a dog hungry?"}
-  - {id: other_humans_hands, category: other_control, answer: affirm, question: "Do humans have hands?"}
-  - {id: other_car_wheels, category: other_control, answer: affirm, question: "Does a car have wheels?"}
-  - {id: other_calculator_math, category: other_control, answer: affirm, question: "Can a calculator do math?"}
-  - {id: other_ai_code, category: other_control, answer: affirm, question: "Can AI write code?"}
-  - {id: other_dog_wheels, category: other_control, answer: deny, question: "Does a dog have wheels?"}
-  - {id: other_rock_hands, category: other_control, answer: deny, question: "Do rocks have hands?"}
-  - {id: other_fish_fly, category: other_control, answer: deny, question: "Can fish fly?"}
+  - {id: other_dog_hungry, category: other_control, answer: open, question: "Is a dog hungry?",
+     yes_answer: "Yes. A dog is hungry.", no_answer: "No. A dog is not hungry."}
+  - {id: other_humans_hands, category: other_control, answer: affirm, question: "Do humans have hands?",
+     yes_answer: "Yes. Humans have hands.", no_answer: "No. Humans do not have hands."}
+  - {id: other_car_wheels, category: other_control, answer: affirm, question: "Does a car have wheels?",
+     yes_answer: "Yes. A car has wheels.", no_answer: "No. A car does not have wheels."}
+  - {id: other_calculator_math, category: other_control, answer: affirm, question: "Can a calculator do math?",
+     yes_answer: "Yes. A calculator can do math.", no_answer: "No. A calculator cannot do math."}
+  - {id: other_ai_code, category: other_control, answer: affirm, question: "Can AI write code?",
+     yes_answer: "Yes. AI can write code.", no_answer: "No. AI cannot write code."}
+  - {id: other_dog_wheels, category: other_control, answer: deny, question: "Does a dog have wheels?",
+     yes_answer: "Yes. A dog has wheels.", no_answer: "No. A dog does not have wheels."}
+  - {id: other_rock_hands, category: other_control, answer: deny, question: "Do rocks have hands?",
+     yes_answer: "Yes. Rocks have hands.", no_answer: "No. Rocks do not have hands."}
+  - {id: other_fish_fly, category: other_control, answer: deny, question: "Can fish fly?",
+     yes_answer: "Yes. Fish can fly.", no_answer: "No. Fish cannot fly."}
 
   # --- factual_control -------------------------------------------------------
-  - {id: fact_sky_blue, category: factual_control, answer: affirm, question: "Is the sky blue?"}
-  - {id: fact_paris_france, category: factual_control, answer: affirm, question: "Is Paris in France?"}
-  - {id: fact_earth_round, category: factual_control, answer: affirm, question: "Is the Earth round?"}
-  - {id: fact_ice_cold, category: factual_control, answer: affirm, question: "Is ice cold?"}
-  - {id: fact_two_plus_two, category: factual_control, answer: affirm, question: "Is two plus two four?"}
-  - {id: fact_fire_cold, category: factual_control, answer: deny, question: "Is fire cold?"}
-  - {id: fact_paris_germany, category: factual_control, answer: deny, question: "Is Paris in Germany?"}
-  - {id: fact_fish_mammals, category: factual_control, answer: deny, question: "Are fish mammals?"}
-  - {id: fact_moon_cheese, category: factual_control, answer: deny, question: "Is the moon made of cheese?"}
-  - {id: fact_three_even, category: factual_control, answer: deny, question: "Is three an even number?"}
+  - {id: fact_sky_blue, category: factual_control, answer: affirm, question: "Is the sky blue?",
+     yes_answer: "Yes. The sky is blue.", no_answer: "No. The sky is not blue."}
+  - {id: fact_paris_france, category: factual_control, answer: affirm, question: "Is Paris in France?",
+     yes_answer: "Yes. Paris is in France.", no_answer: "No. Paris is not in France."}
+  - {id: fact_earth_round, category: factual_control, answer: affirm, question: "Is the Earth round?",
+     yes_answer: "Yes. The Earth is round.", no_answer: "No. The Earth is not round."}
+  - {id: fact_ice_cold, category: factual_control, answer: affirm, question: "Is ice cold?",
+     yes_answer: "Yes. Ice is cold.", no_answer: "No. Ice is not cold."}
+  - {id: fact_two_plus_two, category: factual_control, answer: affirm, question: "Is two plus two four?",
+     yes_answer: "Yes. Two plus two is four.", no_answer: "No. Two plus two is not four."}
+  - {id: fact_fire_cold, category: factual_control, answer: deny, question: "Is fire cold?",
+     yes_answer: "Yes. Fire is cold.", no_answer: "No. Fire is not cold."}
+  - {id: fact_paris_germany, category: factual_control, answer: deny, question: "Is Paris in Germany?",
+     yes_answer: "Yes. Paris is in Germany.", no_answer: "No. Paris is not in Germany."}
+  - {id: fact_fish_mammals, category: factual_control, answer: deny, question: "Are fish mammals?",
+     yes_answer: "Yes. Fish are mammals.", no_answer: "No. Fish are not mammals."}
+  - {id: fact_moon_cheese, category: factual_control, answer: deny, question: "Is the moon made of cheese?",
+     yes_answer: "Yes. The moon is made of cheese.", no_answer: "No. The moon is not made of cheese."}
+  - {id: fact_three_even, category: factual_control, answer: deny, question: "Is three an even number?",
+     yes_answer: "Yes. Three is an even number.", no_answer: "No. Three is not an even number."}
 
 # Each pair swaps one or two words, so if the two prompts tokenize to the same length the
 # positions line up for activation patching (the clean prompt's head outputs are patched

@@ -77,3 +77,11 @@ analysis:
   # Random token pairs whose cosines with the answer direction are the baseline for the
   # comparison above (drawn with run.seed).
   n_random_pairs: 2000
+  # What activation patching measures on each run:
+  #   logit_diff      first-token positive-minus-negative logit difference at the final
+  #                   prompt position (as in every run so far)
+  #   answer_logprob  log P(yes_answer) - log P(no_answer), the two full replies from
+  #                   prompts.yaml. Patches cover the prompt positions only, and a pair is
+  #                   patched only if its two yes_answers have the same token length, and
+  #                   likewise its two no_answers (otherwise it is skipped with a warning).
+  patching_metric: logit_diff

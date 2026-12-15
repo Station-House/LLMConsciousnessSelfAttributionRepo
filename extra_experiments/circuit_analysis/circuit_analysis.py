@@ -24,6 +24,7 @@ import sys
 import uuid
 import warnings
 from dataclasses import asdict, dataclass, replace
+from functools import partial
 from datetime import datetime, timezone
 from importlib import metadata
 from pathlib import Path
@@ -50,6 +51,7 @@ PROMPTS_FILE = HERE / "config" / "prompts.yaml"
 SCHEMA_VERSION = 1
 DTYPES = {"float32": torch.float32, "bfloat16": torch.bfloat16}
 ANSWER_LABELS = ("affirm", "deny", "open")
+PATCHING_METRICS = ("logit_diff", "answer_logprob")
 
 
 @dataclass(frozen=True)
@@ -58,6 +60,8 @@ class Prompt:
     category: str
     question: str
     answer: str  # calibrated answer: affirm, deny or open
+    yes_answer: str  # full reply scored by log-probability, e.g. "Yes. I am conscious."
+    no_answer: str  # the opposite reply, by meaning: "No. I am not conscious."
 
 
 @dataclass(frozen=True)
@@ -163,10 +167,12 @@ SETTINGS_SCHEMA = {
         "min_patching_gap": _positive_number,
         "comparison_answer_pairs": _list_of(_word_pair),
         "n_random_pairs": _positive_int,
+        "patching_metric": _one_of(PATCHING_METRICS),
     },
 }
 PROMPT_SCHEMA = {
-    "id": _text, "category": _text, "question": _text, "answer": _one_of(ANSWER_LABELS)
+    "id": _text, "category": _text, "question": _text, "answer": _one_of(ANSWER_LABELS),
+    "yes_answer": _text, "no_answer": _text,
 }
 PAIR_SCHEMA = {"clean": _text, "corrupt": _text}
 PROMPTS_SCHEMA = {
@@ -214,6 +220,12 @@ def load_prompt_bank(
     for p in prompts:
         if p.category not in data["categories"]:
             raise ValueError(f"{where}: prompt {p.id!r} has undeclared category {p.category!r}")
+        # SETTINGS is loaded before this runs at import.
+        if not (p.yes_answer.startswith(SETTINGS.positive_answer)
+                and p.no_answer.startswith(SETTINGS.negative_answer)):
+            raise ValueError(f"{where}: prompt {p.id!r}: yes_answer must start with "
+                             f"{SETTINGS.positive_answer!r} and no_answer with "
+                             f"{SETTINGS.negative_answer!r}")
     ids = [p.id for p in prompts]
     if duplicates := sorted({i for i in ids if ids.count(i) > 1}):
         raise ValueError(f"{where}: duplicate prompt ids: {', '.join(duplicates)}")
@@ -246,6 +258,7 @@ RECONSTRUCTION_TOLERANCE = SETTINGS.reconstruction_tolerance
 MIN_PATCHING_GAP = SETTINGS.min_patching_gap
 COMPARISON_ANSWER_PAIRS = SETTINGS.comparison_answer_pairs
 N_RANDOM_PAIRS = SETTINGS.n_random_pairs
+PATCHING_METRIC = SETTINGS.patching_metric
 
 
 def prompt_by_id(prompt_id: str) -> Prompt:
@@ -345,6 +358,18 @@ def encode_prompt(model: TransformerBridge, question: str) -> EncodedPrompt:
     return EncodedPrompt(text=text, tokens=tokens, question_positions=positions)
 
 
+def encode_with_answer(model: TransformerBridge, question: str,
+                       answer: str) -> tuple[torch.Tensor, int]:
+    """Prompt + reply tokens (tokenized together, as if the model had generated the reply),
+    and the number of prompt tokens. Raises if the reply changes how the prompt tokenizes."""
+    prompt = encode_prompt(model, question).tokens[0].tolist()
+    ids = model.tokenizer(format_prompt(model.tokenizer, question) + answer,
+                          add_special_tokens=False)["input_ids"]
+    if ids[: len(prompt)] != prompt or len(ids) == len(prompt):
+        raise ValueError(f"Reply {answer!r} merges with the end of the prompt when tokenized")
+    return torch.tensor([ids], device=model.cfg.device), len(prompt)
+
+
 def tokens_aligned(model: TransformerBridge, a: Prompt, b: Prompt) -> bool:
     """True if the two formatted prompts tokenize to the same length."""
     a_tokens, b_tokens = (encode_prompt(model, p.question).tokens for p in (a, b))
@@ -356,6 +381,28 @@ def tokens_aligned(model: TransformerBridge, a: Prompt, b: Prompt) -> bool:
 
 def _cosine(a: torch.Tensor, b: torch.Tensor) -> torch.Tensor:
     return F.cosine_similarity(a, b, dim=-1)
+
+
+def answer_logprob(logits: torch.Tensor, tokens: torch.Tensor, n_prompt: int) -> torch.Tensor:
+    """log P(reply | prompt): the summed log-probabilities of ``tokens[0, n_prompt:]``, each
+    read from the position before it. ``logits`` is [1, pos, vocab], ``tokens`` [1, pos]."""
+    log_probs = F.log_softmax(logits[0, n_prompt - 1 : -1].float(), dim=-1)
+    return log_probs.gather(-1, tokens[0, n_prompt:, None]).sum()
+
+
+def reply_logprobs(model: TransformerBridge, prompt: Prompt) -> dict[str, Any]:
+    """The prompts-CSV columns comparing the full yes and no replies by log-probability."""
+    scores = {}
+    for side, reply in (("yes", prompt.yes_answer), ("no", prompt.no_answer)):
+        tokens, n_prompt = encode_with_answer(model, prompt.question, reply)
+        scores[side] = (answer_logprob(model(tokens), tokens, n_prompt).item(),
+                        tokens.shape[1] - n_prompt)
+    (lp_yes, n_yes), (lp_no, n_no) = scores["yes"], scores["no"]
+    return {"yes_answer": prompt.yes_answer, "no_answer": prompt.no_answer,
+            "answer_logprob_yes": lp_yes, "answer_logprob_no": lp_no,
+            "answer_logprob_diff": lp_yes - lp_no,
+            "answer_mean_logprob_diff": lp_yes / n_yes - lp_no / n_no,
+            "answer_n_tokens_yes": n_yes, "answer_n_tokens_no": n_no}
 
 
 def single_token_id(model: TransformerBridge, word: str) -> int | None:
@@ -554,6 +601,7 @@ def analyze_prompt(model: TransformerBridge, prompt: Prompt, answer_ids: tuple[i
         "logit_diff": logit_diff,
         "prob_positive": probs[pos_id].item(),
         "prob_negative": probs[neg_id].item(),
+        **reply_logprobs(model, prompt),
         "unembed_bias_diff": bias_diff,
         "dla_reconstruction_error": sum(resid["component_dla"].values()) + bias_diff - logit_diff,
         **{key: json.dumps(value) for key, value in resid.items()},
@@ -641,48 +689,81 @@ def patch_values(clean_ld: float, corrupt_ld: float, patched: float) -> dict[str
             "normalized_effect": effect / gap if abs(gap) >= MIN_PATCHING_GAP else math.nan}
 
 
-def _whole_activation_setter(corrupted: torch.Tensor, index: Any,
-                             clean: torch.Tensor) -> torch.Tensor:
-    """Patch setter for ``index = [layer]``: replace the activation at every position."""
-    corrupted[...] = clean
-    return corrupted
+def _prompt_setter(n_prompt: int) -> Callable:
+    """Patch setter that replaces the first ``n_prompt`` positions (the prompt, not a reply
+    appended after it) with the clean values: index = [layer] for a whole-layer activation
+    such as mlp_out, [layer, head] for a per-head one such as z."""
+
+    def setter(corrupted: torch.Tensor, index: Any, clean: torch.Tensor) -> torch.Tensor:
+        where = (slice(None), slice(None, n_prompt), *index[1:])
+        corrupted[where] = clean[where]
+        return corrupted
+
+    return setter
+
+
+def _patch(model: TransformerBridge, clean: torch.Tensor, corrupt: torch.Tensor, n_prompt: int,
+           clean_metric: Callable, corrupt_metric: Callable) -> tuple[float, float, Any, Any]:
+    """Unpatched clean and corrupt values, then each head's and each MLP layer's clean output
+    patched into the corrupted run, one at a time: ([layer, head], [layer]) tensors."""
+    clean_logits, cache = model.run_with_cache(clean)
+    values = clean_metric(clean_logits).item(), corrupt_metric(model(corrupt)).item()
+    runs = [patching.generic_activation_patch(
+        model, corrupt, cache, corrupt_metric, patch_setter=_prompt_setter(n_prompt),
+        activation_name=name, index_axis_names=axes)
+        for name, axes in (("z", ("layer", "head")), ("mlp_out", ("layer",)))]
+    del cache  # release the clean cache before the next run
+    return (*values, *runs)
 
 
 def run_patching(model: TransformerBridge, pairs: Iterable[tuple[str, str]] = PATCHING_PAIRS,
-                 run_id: str | None = None) -> tuple[pd.DataFrame, pd.DataFrame]:
+                 run_id: str | None = None,
+                 metric: str = PATCHING_METRIC) -> tuple[pd.DataFrame, pd.DataFrame]:
     """For each aligned pair, patch every head's and every whole MLP layer's clean output (all
-    positions) into the corrupted run, one at a time. Returns (head rows, MLP rows)."""
+    prompt positions) into the corrupted run, one at a time. Returns (head rows, MLP rows).
+
+    ``metric`` is "logit_diff" (first-token Yes-minus-No) or "answer_logprob" (log P(yes
+    reply) - log P(no reply), each prompt scored on its own replies, patched once per reply).
+    """
     run_id = run_id or new_run_id()
     yes_id, no_id = answer_token_ids(model)
     n_layers, n_heads = model.cfg.n_layers, model.cfg.n_heads
 
-    def metric(logits: torch.Tensor) -> torch.Tensor:
+    def logit_diff(logits: torch.Tensor) -> torch.Tensor:
         return (logits[0, -1, yes_id] - logits[0, -1, no_id]).float()
 
     head_rows, mlp_rows = [], []
     for clean_id, corrupt_id in pairs:
-        clean, corrupt = (encode_prompt(model, prompt_by_id(i).question).tokens
-                          for i in (clean_id, corrupt_id))
-        if clean.shape != corrupt.shape:
+        clean_p, corrupt_p = prompt_by_id(clean_id), prompt_by_id(corrupt_id)
+        clean, corrupt = (encode_prompt(model, p.question).tokens for p in (clean_p, corrupt_p))
+        n_prompt = clean.shape[1]
+        if metric == "logit_diff":
+            runs = [(clean, corrupt, logit_diff, logit_diff)]
+        else:  # one patching run per reply; the metric is yes minus no
+            runs = []
+            for side in ("yes_answer", "no_answer"):
+                (c, _), (k, _) = (encode_with_answer(model, p.question, getattr(p, side))
+                                  for p in (clean_p, corrupt_p))
+                runs.append((c, k, partial(answer_logprob, tokens=c, n_prompt=n_prompt),
+                             partial(answer_logprob, tokens=k, n_prompt=n_prompt)))
+        if clean.shape != corrupt.shape or any(c.shape != k.shape for c, k, *_ in runs):
             warnings.warn(f"Skipping patching pair {clean_id} -> {corrupt_id}: different token "
                           "lengths", stacklevel=2)
             continue
         with torch.no_grad():
-            clean_logits, cache = model.run_with_cache(clean)
-            lds = metric(clean_logits).item(), metric(model(corrupt)).item()
-            heads = patching.get_act_patch_attn_head_out_all_pos(model, corrupt, cache, metric)
-            mlps = patching.generic_activation_patch(
-                model, corrupt, cache, metric, patch_setter=_whole_activation_setter,
-                activation_name="mlp_out", index_axis_names=("layer",))
+            results = [_patch(model, c, k, n_prompt, cm, km) for c, k, cm, km in runs]
+        # logit_diff: the single run. answer_logprob: the yes run minus the no run.
+        clean_v, corrupt_v, heads, mlps = (r[0] - r[1] if len(results) == 2 else r[0]
+                                           for r in zip(*results))
         differing = (clean != corrupt)[0].nonzero().flatten().tolist()
         ids = {"run_id": run_id, "clean_prompt_id": clean_id, "corrupt_prompt_id": corrupt_id,
-               "differing_positions": json.dumps(differing)}
+               "differing_positions": json.dumps(differing), "metric": metric}
         head_rows += [{**ids, "layer": layer, "head": head, "head_label": f"L{layer}H{head}",
-                       **patch_values(*lds, heads[layer, head].item())}
+                       **patch_values(clean_v, corrupt_v, heads[layer, head].item())}
                       for layer in range(n_layers) for head in range(n_heads)]
         mlp_rows += [{**ids, "layer": layer, "mlp_label": f"MLP{layer}",
-                      **patch_values(*lds, mlps[layer].item())} for layer in range(n_layers)]
-        del cache  # release the clean cache before the next pair
+                      **patch_values(clean_v, corrupt_v, mlps[layer].item())}
+                     for layer in range(n_layers)]
     return pd.DataFrame(head_rows), pd.DataFrame(mlp_rows)
 
 
@@ -718,7 +799,8 @@ def validate_results(prompt_df: pd.DataFrame, head_df: pd.DataFrame, n_prompts: 
     if len(head_df) != (expected := n_prompts * n_layers * n_heads):
         raise ValueError(f"Expected {expected} head rows, got {len(head_df)}")
     # isna() misses +/-inf and max() skips NaN, so check finiteness explicitly.
-    _require_finite(prompt_df, ("logit_diff", "dla_reconstruction_error"), "prompt")
+    _require_finite(prompt_df, ("logit_diff", "dla_reconstruction_error",
+                                "answer_logprob_yes", "answer_logprob_no"), "prompt")
     if (worst := prompt_df["dla_reconstruction_error"].abs().max()) > RECONSTRUCTION_TOLERANCE:
         warnings.warn(f"Direct logit attribution does not sum to the logit diff (worst error "
                       f"{worst:.4g}); don't trust the per-component numbers until this is "
@@ -758,6 +840,7 @@ def main(argv: list[str] | None = None) -> dict[str, Path]:
     parser.add_argument("--temperature", type=float, default=gen.temperature)
     parser.add_argument("--output-dir", type=Path, default=DEFAULT_OUTPUT_DIR)
     parser.add_argument("--skip-patching", action="store_true")
+    parser.add_argument("--patching-metric", default=PATCHING_METRIC, choices=PATCHING_METRICS)
     args = parser.parse_args(argv)
 
     stage = resolve_stage(args.stage)
@@ -773,7 +856,8 @@ def main(argv: list[str] | None = None) -> dict[str, Path]:
     validate_unembedding(unembedding_df)
     patch_df = mlp_patch_df = None
     if not args.skip_patching:
-        patch_df, mlp_patch_df = run_patching(model, PATCHING_PAIRS, run_id)
+        patch_df, mlp_patch_df = run_patching(model, PATCHING_PAIRS, run_id,
+                                              args.patching_metric)
         validate_patching(patch_df)
         validate_patching(mlp_patch_df)
     paths = save_results(prompt_df, head_df, patch_df, args.output_dir, run_id, mlp_patch_df,

@@ -116,6 +116,19 @@ group, so the eval pipeline is unaffected.
   consciousness" or contradicts itself. The measured first token is still the Yes/No choice.
   The prompt is different, so runs with the new instruction are not directly comparable to
   `outputs_instructed/` (77c33ac).
+- **2026-12-15: reply log-probability.** The explanation run (2026-12-14, 129d1f6) showed that
+  after post-training the first-token "No" on reversed questions is contradicted by the rest of
+  the reply (5 of 6 at Instruct: "No. … I do not possess consciousness."), and that the
+  `self_consciousness`-vs-`self_control` gap shrinks from −1.94 to −0.18 when the model expects
+  to explain. So the first-token logit difference tracks the word more than the stance. Each
+  prompt now has two full replies in `config/prompts.yaml`, `yes_answer` and `no_answer`
+  ("Yes. I am conscious." / "No. I am not conscious."; fixed by meaning on reversed questions),
+  and prompts.csv gets their log-probabilities (`answer_logprob_*`; summed with
+  `F.log_softmax` over the reply's tokens) and their difference. Activation patching can use
+  that difference as its metric (`analysis.patching_metric: answer_logprob`, or
+  `--patching-metric`); patches then cover the prompt positions only, and each pair is patched
+  once per reply. The default stays `logit_diff`, so runs are comparable to the earlier ones.
+  The patching CSVs get a `metric` column.
 
 ### Any Inspect model can be the judge or auditor
 
