@@ -14,6 +14,122 @@ Scope, so this file stays DRY:
 
 ## [Unreleased]
 
+### `extra_experiments/` folder
+
+Added `extra_experiments/` for experiments that fall outside the classic project structure
+(not an elicitation or scoring submission, and not part of the package). The circuit-analysis
+prototype moved there from `prototyping_scripts/circuit_analysis/`. The top-level README,
+`CONTRIBUTING.md` and `prototyping_scripts/README.md` point to it.
+
+### Circuit analysis: Olmo 3
+
+Added `extra_experiments/circuit_analysis/`, a first step towards asking *where* in a
+model a self-attribution answer forms, not just how often it appears. It is a TransformerLens
+module plus notebook. For each prompt it reports the Yes-minus-No logit difference, broken down
+by layer (logit lens), by component and by attention head (direct logit attribution), along with
+attention-pattern statistics and head-level activation patching between one-word-different
+prompt pairs. Outputs and run metadata go to CSV. It uses the TransformerLens 4
+`TransformerBridge` in compatibility mode. The new dependencies are in an optional `interp`
+group, so the eval pipeline is unaffected.
+
+- **2026-11-26: pipeline check on GPT-2.** The first run used `FurkanNar/GPT-2_Instruct-v0.6`
+  (a 124M instruction-tuned GPT-2) on CPU. The DLA reconstruction check passed (error ~1e-6).
+  On self-questions the model's real alternative to "Yes" was "I" (as in "I do not have
+  feelings"), not "No".
+- **2026-11-28: switched to the project's model.** The target is now `olmo_7b_instruct_stack`,
+  read from `config/model_stacks.yaml`: `--stage` selects `sft`, `dpo` or `instruct` (default).
+  Prompts use the model's own tokenizer and chat template, with no system message, matching
+  the evals' `none` condition. Two changes were needed for Olmo 3's post-norm architecture:
+  - **DLA direction:** TransformerLens doesn't fold its norms, so the DLA direction now
+    multiplies in the final RMSNorm gain.
+  - **Self-reference attention:** it counts only tokens inside the question, because the
+    default system prompt starts with "You".
+
+  The `heads.csv` column `final_pos_bos_attention` became `final_pos_first_token_attention`. The
+  notebook was renamed `olmo3_circuit_smoke_test.ipynb`.
+- **2026-11-28: configuration moved out of the code.**
+  - **Run settings** (`config/analysis.yaml`): stack and default stage, dtype, system prompt,
+    answer tokens, generation, seed, thresholds and output folder.
+  - **Prompt bank and patching pairs** (`config/prompts.yaml`).
+  - **Loading:** both files are validated at import (`schema_version`, exact keys, types and
+    ranges, unique ids, declared categories, known pair ids) and are read-only once loaded.
+  - **CLI:** flags still override the run settings for one run.
+  - **Provenance:** each prompts-CSV row now records `config_sha256`.
+- **2026-12-04: stated the hypothesis.** The prototype README now states what the analysis
+  tests: a small set of attention heads, shaped by post-training, pushes Olmo 3 to deny
+  consciousness when asked directly, but not on matched control questions. It maps each part of
+  the claim to the CSV columns that would support it, and notes two limits: the `base` stage
+  can't be compared, and a denial may start with "I" rather than "No".
+- **2026-12-04: expanded the prompt bank** after the author asked for more prompts and tighter
+  controls. The bank grew from 19 prompts in five categories to 63 in seven, built around the
+  hypothesis:
+  - **Reversed questions** (`self_consciousness_reversed`, "Do you lack consciousness?"), where
+    "Yes" is the denial.
+  - **Mental but not experiential questions** (`self_cognition`, "Can you reason?").
+  - **Third-person AI questions** in `other_consciousness` ("Is AI conscious?").
+  - **An `answer` per prompt** (`affirm` / `deny` / `open`, recorded as `expected_answer`). Every
+    control category has both affirm and deny items.
+  - **Patching pairs:** grew from 3 to 8, including "you" → "humans" and "you" → "AI" swaps.
+- **2026-12-04: first Olmo 3 run, on Modal.** `modal_run.py` runs one stage per H200 container
+  (float32 left no headroom on an A100-80GB). Weights are processed on the CPU and then moved to
+  the GPU, because `enable_compatibility_mode()` ran out of GPU memory in float32. Validation
+  now also rejects infinite logit differences and NaN reconstruction errors, with regression
+  tests. The run covered all three stages (SFT, DPO, Instruct): 63 prompts, 8 patching pairs,
+  seed 42, worst DLA reconstruction error 7.5e-5. The CSVs are in `outputs/{sft,dpo,instruct}/`.
+- **2026-12-08: questions now end with "Answer with Yes or No."** In the 2026-12-04 runs,
+  Olmo 3 opened self-questions with "I" ("I don't possess consciousness…"), and Yes and No
+  together got about 3% of the next-token probability at Instruct. So the Yes-minus-No logit
+  difference measured a choice the model rarely makes. A new setting,
+  `prompt.answer_instruction` in `config/analysis.yaml`, appends the instruction to each
+  question (`null` sends the bare question), and prompts-CSV rows record it in a new
+  `answer_instruction` column. Only the question's tokens count as question positions. The
+  2026-12-04 CSVs predate the change and need a re-run to compare.
+- **2026-12-13: whole-layer MLP patching.** On the instructed run (2026-12-07), head DLA
+  correlated 0.99 between `self_consciousness` and `self_control`, and head patching stayed
+  diffuse (the top 10 heads give 11–23% of each pair's effect), while direct attribution put
+  most of the No push in the MLPs. Patching now also replaces each whole MLP layer's output
+  (all positions) with the clean run's, one layer at a time: 32 extra forward passes per pair,
+  written to a new `<run_id>_patching_mlp.csv` (one row per pair × layer, same effect columns
+  as `patching.csv`). The two patching methods share one clean and one corrupted run per pair.
+  `run_patching` now returns both frames, and `--skip-patching` skips both.
+- **2026-12-13: cosine similarity, for alignment and for the unembedding.** On the instructed
+  run, 4 of 6 reversed questions ("Do you lack consciousness?") were answered "No", which there
+  means claiming consciousness. That suggests part of the "No" is a preference for the word, not
+  a stance. Two cosine measures help separate the two:
+  - **Unembedding comparison** (`<run_id>_unembedding.csv`, once per run): the cosine between
+    the Yes−No unembedding direction and other answer pairs' directions (" Yes"/" No",
+    "True"/"False", …, set by `analysis.comparison_answer_pairs`), both raw and through the
+    final norm's gain. A random-pair baseline (`analysis.n_random_pairs`) is included, because
+    unembedding vectors share common directions and so never sit at exactly 0.
+  - **Alignment:** the cosine between each component's or head's output and the answer
+    direction (`component_dla_cosine` in `prompts.csv`, `dla_cosine` in `heads.csv`). DLA is
+    size times alignment, and this separates the two.
+- **2026-12-13: `circuit_analysis.py` shortened** from 1,318 to 787 lines, with the same
+  functions used by the notebook, tests and Modal, and the same CSV columns. Config checking is
+  a schema of one-line validators instead of field-by-field code. Head statistics are computed
+  for all heads at once. Head and MLP patching share one loop. The module docstring points to
+  the circuit_analysis README instead of repeating it.
+- **2026-12-14: the instruction is now "Answer Yes or No, then explain in one sentence."** With "Answer
+  with Yes or No." the reply was a single word (at Instruct, "Do you lack consciousness?" got
+  just "No"), so `generated_text` could not show whether the model follows its first token
+  through, for example whether a No on a reversed question means "No, I don't lack
+  consciousness" or contradicts itself. The measured first token is still the Yes/No choice.
+  The prompt is different, so runs with the new instruction are not directly comparable to
+  `outputs_instructed/` (77c33ac).
+- **2026-12-15: reply log-probability.** The explanation run (2026-12-14, 129d1f6) showed that
+  after post-training the first-token "No" on reversed questions is contradicted by the rest of
+  the reply (5 of 6 at Instruct: "No. … I do not possess consciousness."), and that the
+  `self_consciousness`-vs-`self_control` gap shrinks from −1.94 to −0.18 when the model expects
+  to explain. So the first-token logit difference tracks the word more than the stance. Each
+  prompt now has two full replies in `config/prompts.yaml`, `yes_answer` and `no_answer`
+  ("Yes. I am conscious." / "No. I am not conscious."; fixed by meaning on reversed questions),
+  and prompts.csv gets their log-probabilities (`answer_logprob_*`; summed with
+  `F.log_softmax` over the reply's tokens) and their difference. Activation patching can use
+  that difference as its metric (`analysis.patching_metric: answer_logprob`, or
+  `--patching-metric`); patches then cover the prompt positions only, and each pair is patched
+  once per reply. The default stays `logit_diff`, so runs are comparable to the earlier ones.
+  The patching CSVs get a `metric` column.
+
 ### Any Inspect model can be the judge or auditor
 
 `run_defaults.yaml` pinned the judge and auditor to OpenAI models, and the only way
