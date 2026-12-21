@@ -15,7 +15,8 @@ import circuit_analysis as ca  # noqa: E402
 
 
 def _frames(logit_diff=1.0, recon=0.0):
-    prompt_df = pd.DataFrame({"logit_diff": [logit_diff], "dla_reconstruction_error": [recon]})
+    prompt_df = pd.DataFrame({"logit_diff": [logit_diff], "dla_reconstruction_error": [recon],
+                              "answer_logprob_yes": [-1.0], "answer_logprob_no": [-2.0]})
     head_df = pd.DataFrame({"dla": [0.0] * 4})
     return prompt_df, head_df
 

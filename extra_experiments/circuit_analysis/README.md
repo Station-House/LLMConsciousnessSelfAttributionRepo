@@ -445,6 +445,12 @@ instruction.
 All three sets predate the reply log-probability, so they have no `answer_*` columns and no
 `metric` column in the patching CSVs; their patching is on the logit difference.
 
+The reply log-probability results are in `outputs_reply_logprob/` (2026-12-21, commit ea3fe0a, run
+with `--skip-patching`): `explained/{sft,dpo,instruct}/` uses the current instruction and
+`instructed/{sft,dpo,instruct}/` uses "Answer with Yes or No.". Only `prompts.csv` is kept there,
+because the heads and unembedding values are identical to those in `outputs_explained/` and
+`outputs_instructed/`.
+
 CSVs from the earlier GPT-2 Instruct runs (before the switch to Olmo) may still sit in
 `outputs/`. They use the older column names (`final_pos_bos_attention`, `prompt_template`) and
 have no stack or stage columns.
