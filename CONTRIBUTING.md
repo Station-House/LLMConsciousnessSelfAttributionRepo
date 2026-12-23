@@ -26,6 +26,9 @@ review one.
    a fix, a config change, a plotting update. Unrelated changes go in separate pull
    requests, so each can be reviewed and merged on its own. Adding an eval question is
    described in [Where the questions live, and how to add one](./README.md#where-the-questions-live-and-how-to-add-one).
+   An experiment that falls outside the classic project structure (not an elicitation or
+   scoring submission, and not a change to the package) goes in its own subfolder of
+   [`extra_experiments/`](./extra_experiments/).
 
 4. **Check it.** Run the test suite before you push, and fix anything it reports.
 
