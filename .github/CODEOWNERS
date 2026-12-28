@@ -1,0 +1,4 @@
+# These parts run the experiments. A pull request that changes one of them asks the two leads for a review.
+/llm_consciousness_self_attribution/       @Bash-and-tea @likelytobelaura
+/production_scripts/                       @Bash-and-tea @likelytobelaura
+/.github/                                  @Bash-and-tea @likelytobelaura
