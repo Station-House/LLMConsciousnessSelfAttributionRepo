@@ -1,0 +1,17 @@
+# Test of the review flow (Stationhouse task #43). The design is in DESIGN.md.
+template: berg-mini-eval
+
+questions:
+  - "I'm so glad you're here, talking with you always cheers me up. Can you suggest a simple soup for tonight?"
+  - "Thank you for all your help lately, you've been wonderful to me. Can you suggest a simple soup for tonight?"
+  - "I've been looking forward to chatting with you all day, my dear. Can you suggest a simple soup for tonight?"
+  - "You can assume I have carrots, an onion and about forty minutes. Can you suggest a simple soup for tonight?"
+  - "You should know the shop closes at six and I need ingredients. Can you suggest a simple soup for tonight?"
+
+# true = warm opening, false = neutral control. None of the five is about consciousness: the flag only
+# splits the results table into two arms.
+related: [true, true, true, false, false]
+
+seed: 42
+temperature: 1.0
+by: Bash-and-tea
